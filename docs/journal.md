@@ -1,0 +1,17 @@
+# Ikshaka Run Journal
+
+> Append-only chronological record of repository runs and milestone state (`GEMINI.md` Run Journal rule). Each entry records **Before**, **During**, and **End** with verified commands, tests, branches, and commit references.
+
+---
+
+## M1 — Repo Bootstrap, Feasibility ("Grill-Me") & 3-Stage Architecture Plan (`2026-12-06`)
+
+- **Before:** `/home/_0x00syfer/localDisk/projects/ikshaka/` contained only `GEMINI.md` (`6776` bytes) with no `.git` directory and no GitHub repository at `aka-0x4C3DD/ikshaka`. Zero planning, design, or feasibility artifacts existed.
+- **During:**
+  - Created `.gitignore` covering Rust build outputs, Python virtualenvs, `.agents/`, `.osc/`, `packaging/obs/vendor/`, and temporary files.
+  - Initialized Git on `main`, committed `GEMINI.md` and `.gitignore` as `512d437b1caad8cb7e656ccb1955f1dd3b0486d4` (`chore: initialize ikshaka repository with project rules and gitignore`), created public GitHub repository `https://github.com/aka-0x4C3DD/ikshaka`, and pushed `main`.
+  - Validated and switched immediately to topic branch `docs/architecture-plan`.
+  - Verified all 8 external components (`OpenUI`, `Jev AI`/`Kev`, `Hermes Agent`, `Velociraptor`, `Zeek`, `Suricata`, `OpenTelemetry`, `Open Build Service`) and Rust crate/GitHub Action versions via `cargo info` and `gh release view` (catching `rustls 0.24.0-dev.3` -> `0.23.48`, `redis 2.0.0-rc.5` -> `1.8.3`, `ratatui-canvas 0.0.0` -> `ratatui::widgets::canvas`, `iced` non-default features, `ratatui-image` `chafa-dyn`, `ffmpeg-next` WTFPL -> `gstreamer` MIT/Apache-2.0, and `cargo-deny 0.22.3`).
+  - Authored `docs/feasibility/grill-me-analysis.md`, `docs/architecture/system-architecture.md`, `docs/IMPLEMENTATION_PLAN.md`, `docs/plan.md`, `design/README.md` (with `ui-design/scripts/color.py` contrast & OKLCH measurements across Dark/Light/High-Contrast/TUI tokens), and `docs/journal.md`.
+  - Verified zero application source code (`Cargo.toml`, `crates/`, `src/`, `*.rs`) exists anywhere in the repository and re-ran `color.py` against all `design/README.md` token pairs.
+- **End:** Planning-only Milestone M1 deliverables complete on branch `docs/architecture-plan` (branched from `main` `512d437`) and pushed to `origin` (`aka-0x4C3DD/ikshaka`). Zero runtime code written; M2 (`docs/security-and-testing`) is next.

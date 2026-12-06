@@ -1,0 +1,32 @@
+# Ikshaka Project Status Tracker
+
+**Last Updated:** `2026-12-06`  
+**Current Scope:** Strictly Planning, Feasibility, Repository Bootstrap & CI/CD Scaffolding (Zero Application Code).
+
+---
+
+## Planning & Scaffolding Milestones (M1 – M4)
+
+| Milestone | Scope | Branch | Status | Notes |
+|---|---|---|---|---|
+| **M1** | Repo Bootstrap, Grill-Me Feasibility, 3-Stage Architecture, Implementation Plan, Native UI/UX Plan & Journal | `docs/architecture-plan` | **COMPLETE (M1 Deliverables Authored)** | Repo `aka-0x4C3DD/ikshaka` initialized (`main`), all M1 planning docs & `color.py` measurements completed; awaiting M1 verification & M2 start |
+| **M2** | STRIDE Threat Model, Autonomy/Approval Boundaries & Zero-Mock Real-World Testing Strategy | `docs/security-and-testing` | `PLANNED` | Depends on M1 |
+| **M3** | Banner SVG/PNG Assets, Showcase `README.md` (Mermaid), Cross-Platform GitHub Actions CI & OBS Packaging | `ci/readme-and-scaffolding` | `PLANNED` | Depends on M2 |
+| **M4** | Independent Rubric Evaluation, Whole-Project Audit, Remote CI Watch & Merge to `main` | `main` | `PLANNED` | Depends on M3 |
+
+---
+
+## Implementation Phases (Phase 0 – Phase 7)
+
+> **Note:** Implementation phases remain `DEFERRED / NOT STARTED` until the full M1–M4 planning package is reviewed and the user explicitly authorizes Phase 0 coding.
+
+| Phase | Target Scope | Status |
+|---|---|---|
+| **Phase 0** | Workspace Skeleton, `ikshaka-core`, `ikshaka-bus`, `ikshaka-storage`, `ikshaka-policy` | `DEFERRED / NOT STARTED` |
+| **Phase 1** | `ikshaka-ingest` (Velociraptor, Suricata, Zeek, OTLP) | `DEFERRED / NOT STARTED` |
+| **Phase 2** | Stage 1 (`ikshaka-graph` + `ikshaka-triage` + Kev/Jev sidecar) | `DEFERRED / NOT STARTED` |
+| **Phase 3** | Stage 2 (`ikshaka-investigate` Hermes ACP + `ikshaka-chatboard` RSS) | `DEFERRED / NOT STARTED` |
+| **Phase 4** | `ikshaka-ui-core` (OpenUI Lang + `LibrarySpec` + Multimodal Media) | `DEFERRED / NOT STARTED` |
+| **Phase 5** | Native Rust GUI (`iced`) + TUI (`ratatui`) + QUIC Remote (`quinn`) | `DEFERRED / NOT STARTED` |
+| **Phase 6** | End-to-End 3-Stage Live Flows & OBS Linux Packaging Builds | `DEFERRED / NOT STARTED` |
+| **Phase 7** | Tier 4 Hardware-in-the-Loop Verification & v1.0 Hardening | `DEFERRED / NOT STARTED` |
