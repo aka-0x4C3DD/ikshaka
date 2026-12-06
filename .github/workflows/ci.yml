@@ -22,6 +22,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  detect-workspace:
+    name: Detect Cargo Workspace
+    runs-on: ubuntu-latest
+    outputs:
+      has_cargo: ${{ steps.check.outputs.has_cargo }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - id: check
+        shell: bash
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
+          fi
+
   workflow-and-yaml-lint:
     name: Workflow & YAML Lint
     runs-on: ubuntu-latest
@@ -84,7 +100,7 @@ jobs:
             fi
           fi
           python - <<'PY'
-          import os, re, pathlib
+          import re, pathlib
 
           required = [
               "GEMINI.md",
@@ -114,7 +130,6 @@ jobs:
           broken = []
           for md in md_files:
               text = md.read_text(encoding="utf-8")
-              # Strip fenced code blocks before scanning links
               stripped = re.sub(r'```.*?```', '', text, flags=re.DOTALL)
               for match in link_re.finditer(stripped):
                   target = match.group(1).strip().split()[0]
@@ -317,8 +332,9 @@ jobs:
 
   rust-fmt-clippy-audit:
     name: Rust fmt, clippy & zero-mock audit
+    needs: [detect-workspace]
+    if: needs.detect-workspace.outputs.has_cargo == 'true'
     runs-on: ubuntu-latest
-    if: hashFiles('Cargo.toml') != ''
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@v1
@@ -352,16 +368,17 @@ jobs:
 
   rust-deny:
     name: Cargo Deny (Licenses & Advisories)
+    needs: [detect-workspace]
+    if: needs.detect-workspace.outputs.has_cargo == 'true'
     runs-on: ubuntu-latest
-    if: hashFiles('Cargo.toml') != ''
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: EmbarkStudios/cargo-deny-action@v2.1.5
 
   tier-1-standard:
     name: Tier 1 Standard CI (${{ matrix.os }})
-    needs: [rust-fmt-clippy-audit, rust-deny]
-    if: hashFiles('Cargo.toml') != ''
+    needs: [detect-workspace, rust-fmt-clippy-audit, rust-deny]
+    if: needs.detect-workspace.outputs.has_cargo == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -429,8 +446,8 @@ jobs:
 
   tier-2-privileged:
     name: Tier 2 Privileged (FUSE, veth, bubblewrap)
-    needs: [rust-fmt-clippy-audit]
-    if: hashFiles('Cargo.toml') != ''
+    needs: [detect-workspace, rust-fmt-clippy-audit]
+    if: needs.detect-workspace.outputs.has_cargo == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -454,8 +471,8 @@ jobs:
 
   tier-3-desktop-session:
     name: Tier 3 Desktop Session (Wayland, Portals, PipeWire)
-    needs: [rust-fmt-clippy-audit]
-    if: hashFiles('Cargo.toml') != ''
+    needs: [detect-workspace, rust-fmt-clippy-audit]
+    if: needs.detect-workspace.outputs.has_cargo == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -485,18 +502,19 @@ jobs:
           trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
           export WLR_BACKENDS=headless
           export WLR_LIBINPUT_NO_DEVICES=1
-          dbus-run-session -- bash -c '
-            sway &
-            SWAY_PID=$!
-            trap "kill $SWAY_PID 2>/dev/null || true" EXIT
-            cargo nextest run --workspace --features tier-desktop-session --retries 0
-          '
+          dbus-run-session -- bash -s <<'BASH'
+          set -euo pipefail
+          sway &
+          SWAY_PID=$!
+          trap 'kill "$SWAY_PID" 2>/dev/null || true' EXIT
+          cargo nextest run --workspace --features tier-desktop-session --retries 0
+          BASH
 
   tier-4-hil:
     name: Tier 4 Hardware-in-the-Loop (Fail-Closed)
-    needs: [rust-fmt-clippy-audit]
+    needs: [detect-workspace, rust-fmt-clippy-audit]
     if: >-
-      hashFiles('Cargo.toml') != '' &&
+      needs.detect-workspace.outputs.has_cargo == 'true' &&
       ((github.event_name == 'workflow_dispatch' && inputs.run_hil) || startsWith(github.ref, 'refs/tags/v'))
     runs-on: [self-hosted, hil]
     steps:
@@ -516,6 +534,7 @@ jobs:
     name: Mandatory CI Gate
     runs-on: ubuntu-latest
     needs:
+      - detect-workspace
       - workflow-and-yaml-lint
       - planning-docs-and-assets
       - obs-packaging-lint
@@ -532,6 +551,7 @@ jobs:
         run: |
           set -euo pipefail
           for res in \
+            "${{ needs.detect-workspace.result }}" \
             "${{ needs.workflow-and-yaml-lint.result }}" \
             "${{ needs.planning-docs-and-assets.result }}" \
             "${{ needs.obs-packaging-lint.result }}" \
