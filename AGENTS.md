@@ -1,0 +1,80 @@
+# AGENTS.md
+
+Master instructions for every coding agent in this repository (`Codex`, `Claude Code` via `@AGENTS.md`, `Cursor`, `Grok`, aligned with [`GEMINI.md`](GEMINI.md)). Keep `CLAUDE.md` starting with `@AGENTS.md` on line 1, and keep must-follow rules well within the first **32 KiB** (`32,768` bytes) of this file.
+
+**Precedence:** `current session owner instruction > product entry file (AGENTS.md / GEMINI.md) > user-level instructions > skill defaults`. Two sections: **Section 1** is how we build; **Section 2** is Ikshaka. When they conflict, Section 1 wins on mechanics and Section 2 wins on product; when a library or vendored skill default conflicts with this file, this file wins. **Route, don't summarize:** match your current moment in **§ 1.4 Task Router** and open every matching file *before* acting.
+
+---
+
+# 1. How We Build (Mechanics & Repository Rules)
+
+## 1.1 Skill, Tool & MCP Audit
+
+1. **Audit upfront:** At phase or task start, inspect available built-in tools, connected MCP servers (`context7`, `gemini-api-docs`, `rea`, `gtk-mcp`), and installed skills (`SKILL.md`).
+2. **Use `context7` for crate APIs:** Run `resolve-library-id` + `query-docs` before writing code against `iced`, `slint`, `quinn`, `ashpd`, `reis`, or OS crates.
+3. **Never invent capabilities:** Validate tool schemas, inputs, and outputs; prefer existing tools over recreating them; do not invoke unrelated skills unnecessarily.
+
+## 1.2 Dependencies, Zero Mocks & Real CI Tiers
+
+- **Latest stable pins only:** Pin Cargo crates, `rustup` (`stable`, floor `rustc >= 1.100` / `1.100.1`), and GitHub Actions (`actions/checkout@v7.0.1`, etc.) to verified latest stable releases via `cargo info`, `cargo update`, or `gh release view` (never pre-releases or placeholders such as `rustls 0.24.0-dev.3`, `redis 2.0.0-rc.5`, `ratatui-canvas 0.0.0`, or WTFPL `ffmpeg-next`).
+- **Zero mocks & zero `#[ignore]`:** Never create `struct Mock*` / `Fake*` / `Stub*`, `MOCK_BACKEND` toggles, unverified `shortcut:` stubs, or `#[ignore]` tests (`grep -rn "#\[ignore" crates/` must stay empty). Every test exercises real crypto, real loopback networking, real sandboxes, and real OS/compositor APIs.
+- **Real CI Tiers (mandatory merge/release gates; identical assertions across tiers):**
+
+| Tier | Cargo Feature | Runner Environment | Real Resources Exercised |
+|---|---|---|---|
+| **1 Standard CI** | *(none — default)* | `ubuntu` (`xvfb-run dbus-run-session`), `windows`, `macos` | Loopback QUIC/TLS, WebDAV/SFTP, PTY, filesystem sandboxes, D-Bus, IPC, `DIAG-01` |
+| **2 Privileged** | `tier-privileged` | Linux runner with `sudo`/root | Real `/dev/fuse` mount, `veth`, `bubblewrap`, `v4l2loopback` |
+| **3 Desktop-Session** | `tier-desktop-session` | Linux Wayland compositor + XDG Portals + PipeWire | `live_wayland_input_capture_portal_opens_eis`, screencast, audio, input, clipboard, camera permissions |
+| **4 Hardware-in-the-Loop** | `tier-hil` | Self-hosted `[self-hosted, hil]` runner | Physical camera/mic/display; fails closed as **`BLOCKED / NOT EXECUTED`** when hardware is absent |
+
+## 1.3 Working Rules, TDD, Journal & Git Workflow
+
+- **Planning-only boundary (until Phase 0 is authorized):** Keep zero application runtime code (`Cargo.toml`, `Cargo.lock`, `crates/`, `src/`, `*.rs` are forbidden and rejected by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+- **`ponytail` (`full`) on every coding turn:** Smallest complete diff, no premature "for later" code, `shortcut: <limit>, <when to upgrade>` comments on temporary limits, and end coding replies with 1–2 lines noting anything skipped/not checked and any risk *(receipt: missed on `feat/phase-1-detect`, 2026-11-29)*.
+- **Strict TDD & code-over-prose:** Write failing real unit/integration tests first, watch red, then implement. Where compliance depends on memory at a decisive moment, enforce it in CI/tests rather than prose alone.
+- **Run Journal & Status:** Update [`docs/plan.md`](docs/plan.md) and append **Before / During / End** to [`docs/journal.md`](docs/journal.md) after every run.
+- **Git & Remote CI:** Branch per milestone (never commit or push directly to `main`; PRs only on request). Commit when tests pass using Conventional Commits via heredoc (`git commit -F -`, never `-m "..."` with backticks). Push completed phases to `origin` and run `gh run watch --exit-status` to 100% green across Linux, macOS, and Windows.
+
+## 1.4 Task Router
+
+At the start of every new task, match every applicable row below and open its files **before** acting — even if read earlier in a long session:
+
+| When you are… | The rule that applies | Open before acting |
+|---|---|---|
+| Starting or going through a phase | Audit built-in tools, MCP servers (`context7`, etc.), and skills upfront; obey planning-only zero-code guard if `Cargo.toml` is absent | [`GEMINI.md`](GEMINI.md) · [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) · [`docs/plan.md`](docs/plan.md) |
+| Writing, fixing, refactoring, or choosing deps | Read touched code first; smallest complete diff (`ponytail`); verify latest stable pins (`cargo info`/`cargo update`) and crate docs via `context7` | [`GEMINI.md`](GEMINI.md) · [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) · `ponytail` + `rust-pro` |
+| Adding or changing behavior | Strict TDD with **real** tests (zero mocks, zero `#[ignore]`, identical assertions under `tier-*` features) | [`docs/testing/real-world-testing-strategy.md`](docs/testing/real-world-testing-strategy.md) · `test-driven-development` |
+| Touching Stage 1 sidecars (`Kev`, `SemIf-OpenJev`, `Jev`) | Enforce `noul`/`choice<=16` (`422` on `score`/`box`), `<=4,000`-token fail-closed cap, offline calibration, and `--model <dir>` + `HF_HUB_OFFLINE=1` in `.venv-semif` | [`docs/feasibility/grill-me-analysis.md`](docs/feasibility/grill-me-analysis.md) · [`docs/architecture/system-architecture.md`](docs/architecture/system-architecture.md) |
+| Touching crypto, auth, pairing, IPC, sandbox, files, or daemon | Verify STRIDE mitigations, 5-layer Hermes RO perimeter, `ApprovalGate`, `KillSwitch`, OS keyring, and path sandboxing | [`docs/security/threat-model.md`](docs/security/threat-model.md) · `threat-modeling-expert` + `cc-skill-security-review` + `auth-implementation-patterns` |
+| Touching R3 diagnostics or GitHub bug issue URLs | Zero GitHub API calls or tokens; opt-in verbose logs default OFF; dual-pass scrub; `<=2 MiB`/`<=512 KiB` caps; `<=2,000`-byte `bug_report.yml` URL | [`docs/architecture/system-architecture.md`](docs/architecture/system-architecture.md) § 5.5 · [`design/README.md`](design/README.md) § 4.1 · [`.github/ISSUE_TEMPLATE/bug_report.yml`](.github/ISSUE_TEMPLATE/bug_report.yml) |
+| Building or styling desktop/TUI screens, themes, or OpenUI | Brand chrome **Ikshaka**; native `iced`/`ratatui` only (zero Electron/HTML); check Jobs Map, 14 UI states, and `color.py` WCAG 2.2 AA contrast | [`design/README.md`](design/README.md) · `ui-design` + `ui-states` + `ui-a11y` |
+| Writing contributor docs, README, PR/issue templates, or editing this file | Keep `CLAUDE.md` line 1 `@AGENTS.md`, `AGENTS.md` `< 32 KiB`, `../` links in `.github/*.md`, and zero broken links (no links to deferred `LICENSE-*`) | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`README.md`](README.md) · [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) |
+| Starting a task or saving work in Git | Topic branch per milestone; Conventional Commits via `git commit -F -` (never direct to `main`) | [`CONTRIBUTING.md`](CONTRIBUTING.md) § 4 · `create-branch` + `commit` |
+| Finishing a run or completing a phase | Update `docs/plan.md`, append **Before / During / End** to `docs/journal.md`, commit, push, and `gh run watch --exit-status` green on all OS runners | [`docs/plan.md`](docs/plan.md) · [`docs/journal.md`](docs/journal.md) · `commit` + `git-pushing` |
+| Reviewing changes or a PR | Full plain-English quality & lean review with concrete failure cases and verified tool outputs | `ponytail-review` · [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) |
+| Editing CI/CD workflows or OBS packaging | Keep `rustc >= 1.100`, latest stable Actions, `yamllint` + `actionlint`, `mmdc`, OBS lint, and all mandatory gates (`ci-gate`) | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) · [`.github/workflows/obs-sync.yml`](.github/workflows/obs-sync.yml) · [`packaging/obs/README.md`](packaging/obs/README.md) · `ci-cd-and-automation` |
+
+---
+
+# 2. This App — Ikshaka
+
+## 2.1 What It Is
+
+**Ikshaka** is a modular 3-stage security monitoring, fast triage, deep AI investigation, and human-governed response system operating across `OnPremAirGapped` and `HybridEdgeCloud` topologies.
+
+## 2.2 Architecture, Native UI & Sidecars
+
+- **14-crate hexagonal Rust workspace (MSRV `1.100`, `ikshakad` + `ikshaka`):** Acyclic core/bus/storage/policy/ingest/graph/triage/chatboard/investigate/ui-core/gui/tui layers (`MIT OR Apache-2.0` planned; root `LICENSE-*` deferred to Phase 0).
+- **Strictly native Rust UI:** `iced 0.14.0` desktop GUI (`ashpd`/`reis` portals, `quinn` QUIC mTLS) and `ratatui 0.30.2` + `ratatui-image 12.0.0` SSH TUI rendering `openui-lang 0.1.1` `LibrarySpec` and `petgraph` `EntityGraph`s — **zero Electron, zero webview, zero HTML/CSS**.
+- **Process/wire license isolation & `uv` sidecars:** External tools (`Velociraptor` `AGPL-3.0`, `Suricata` `GPL-2.0`, `Zeek` `BSD-3-Clause`, `OTLP` `Apache-2.0`) communicate strictly over IPC/wire. AI sidecars run in isolated `uv` virtualenvs: `.venv-kev` (`Python >=3.12,<3.14`, `:8009`), `.venv-semif` (`Python 3.10–3.13`, `:8010` / `0600` UDS, `noul`/`choice<=16`, `<=4,000`-token fail-closed cap, `--model <dir>` + `HF_HUB_OFFLINE=1`), and `.venv-hermes` (`Python 3.14`, `hermes acp` sandbox).
+
+## 2.3 Hard Security & Diagnostic Invariants
+
+- **5-layer Hermes perimeter & Kill-Switch:** Immutable read-only `~/.hermes/` OS mounts, registry-blocking egress proxy, off-sandbox `O_NOFOLLOW` staging, mandatory Rust-grounded `ApprovalGate` (`timeout = Deny`, `allow_always` disabled), and instant `Ctrl+Shift+K` `AtomicBool` `KillSwitch`.
+- **Hybrid redaction & R3 diagnostics:** Hybrid egress strips secrets/PII and blocks raw blobs/images by default. In-app issue reporting uses strictly offline archive export (`<= 2 MiB` uncompressed / `<= 512 KiB` compressed, opt-in verbose logs default OFF, dual-pass scrubbing, mandatory `DiagnosticPreview`) + `<= 2,000`-byte `bug_report.yml` URL (zero `api.github.com` calls, zero GitHub tokens).
+
+## 2.4 Status
+
+Planning, architecture, contributor docs, and CI/OBS scaffolding active (`M1–M5` planning complete; [`CLAUDE.md`](CLAUDE.md) loads this file via `@AGENTS.md`).
+**Zero application runtime code** (`Cargo.toml`, `crates/`, `src/`, `*.rs` forbidden until Phase 0 is explicitly authorized; Phases `0–7` remain `DEFERRED / NOT STARTED`).
+Full milestone status and chronological run history: [`docs/plan.md`](docs/plan.md) · [`docs/journal.md`](docs/journal.md).

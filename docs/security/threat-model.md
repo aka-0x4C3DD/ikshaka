@@ -8,7 +8,7 @@
 
 ## 1. System Scope, High-Value Assets & Trust Boundaries
 
-Ikshaka operates as a 3-stage security monitoring, analysis, and response system spanning untrusted network/endpoint telemetry, probabilistic Stage 1 classification (`Kev`/`Jev`), a Stage 2 autonomous agent (`Hermes Agent` via `hermes acp`) with browser/terminal/MCP capabilities, and a native Rust Stage 3 human oversight plane (`iced 0.14.0` + `ratatui 0.30.2` rendering `openui-lang 0.1.1`).
+Ikshaka operates as a 3-stage security monitoring, analysis, and response system spanning untrusted network/endpoint telemetry, probabilistic Stage 1 classification (`Kev`/`SemIf-OpenJev`/`Jev`), a Stage 2 autonomous agent (`Hermes Agent` via `hermes acp`) with browser/terminal/MCP capabilities, and a native Rust Stage 3 human oversight plane (`iced 0.14.0` + `ratatui 0.30.2` rendering `openui-lang 0.1.1`).
 
 ### 1.1 High-Value Assets (`A1`–`A6`)
 
@@ -17,28 +17,29 @@ Ikshaka operates as a 3-stage security monitoring, analysis, and response system
 | **A1** | **Fleet `root`/`SYSTEM` Execution Plane** | Velociraptor endpoint agents (`:8001` mTLS), `suricatasc`, host firewall/process containment hooks (`ikshaka-policy`, `ikshaka-ingest`) | Integrity & strict authorization: prevent unauthorized remote code execution, lateral remediation, or self-DoS on `ProtectedAssets`. |
 | **A2** | **`ApprovalGate` & `KillSwitch` Decision Integrity** | `ikshaka-policy`, `ikshaka-ui-core`, `ikshaka-gui`, `ikshaka-tui`, `rusqlite` audit ledger | Non-bypassable human authority: Stage 1/2 agents cannot forge `ApprovalTicket`s, hide true action diffs, or clear `KillSwitch`. |
 | **A3** | **Stage 2 Hermes Execution Perimeter** | `ikshaka-investigate`, `~/.hermes/` (`skills/`, `memories/`, `cron/`, `plugins/`, `config.yaml`), `mcp_servers`, `Python 3.14` `uv` env | Integrity & containment: prevent prompt-injected or autonomous acquisition/mutation of skills, MCP servers, packages, sibling state, or agent config. |
-| **A4** | **Cryptographic Keys & API Secrets** | `keyring 4.2.0` + `zeroize 1.9.2` (`Jev`/cloud LLM keys, `KEV_API_KEY`, Velociraptor RO/RW mTLS certs, QUIC mTLS certs, Zeek CURVE keys) | Confidentiality: zero plaintext secrets on disk configs, logs, core dumps, or swapped RAM. |
-| **A5** | **Raw Telemetry, PII & Forensic Artifacts** | `ikshaka-storage` (`ArtifactVault`, `DuckDB`, `rusqlite`, `redb`), `EventEnvelope` v1 (`raw_ref`, `process_ctx.cmdline`) | Confidentiality & tamper-evidence: raw artifacts never leave on-prem in Hybrid mode; tamper-evident `integrity_sha256` & `sha256` blobs. |
+| **A4** | **Cryptographic Keys & API Secrets** | `keyring 4.2.0` + `zeroize 1.9.2` (`Jev`/cloud LLM keys, `KEV_API_KEY`, `SEMIF_API_KEY`, Velociraptor RO/RW mTLS certs, QUIC mTLS certs, Zeek CURVE keys) | Confidentiality: zero plaintext secrets on disk configs, logs, core dumps, or swapped RAM; **zero GitHub API/PAT tokens** are ever stored in `keyring`, configs, env, or binaries (R3 zero-token invariant). |
+| **A5** | **Raw Telemetry, PII & Forensic Artifacts** | `ikshaka-storage` (`ArtifactVault`, `DuckDB`, `rusqlite`, `redb`), `EventEnvelope` v1 (`raw_ref`, `process_ctx.cmdline`), `DiagnosticBundle` exports | Confidentiality & tamper-evidence: raw artifacts never leave on-prem in Hybrid mode or via `DiagnosticBundle` exports; tamper-evident `integrity_sha256` & `sha256` blobs. |
 | **A6** | **Stage 1/2 Classification & Threat-Intel Integrity** | `ikshaka-graph`, `ikshaka-triage`, `ikshaka-chatboard` (`EntityGraph`, `ChatboardPost`, `TriageVerdict`) | Availability & integrity: resist telemetry floods, prompt injection via RSS/logs, and silent System 1 degradation. |
 
 ### 1.2 Canonical Component & Port Pin Reference
 
-This threat model binds strictly to the **14 workspace crates** (**12 library crates** + **2 binary targets**) and **11 `ikshaka-core` port contracts**:
+This threat model binds strictly to the **14 workspace crates** (**12 library crates** + **2 binary targets**) and **12 `ikshaka-core` port contracts**:
 
 - **12 Library Crates:** `ikshaka-core`, `ikshaka-bus`, `ikshaka-storage`, `ikshaka-policy`, `ikshaka-ingest`, `ikshaka-graph`, `ikshaka-triage`, `ikshaka-chatboard`, `ikshaka-investigate`, `ikshaka-ui-core`, `ikshaka-gui`, `ikshaka-tui`.
 - **2 Binary Targets:** `ikshaka-daemon` *(binary: `ikshakad`)*, `ikshaka-cli` *(binary: `ikshaka`)*.
-- **11 `ikshaka-core` Port Contracts:** `TelemetrySource`, `EventBus`, `EntityGraphEngine`, `System1Classifier`, `DeepAgentSession`, `ChatboardHub`, `ApprovalGate`, `KillSwitch`, `OpenUiRenderer`, `MediaAnalyzer`, `ArtifactVault`.
+- **12 `ikshaka-core` Port Contracts:** `TelemetrySource`, `EventBus`, `EntityGraphEngine`, `System1Classifier`, `DeepAgentSession`, `ChatboardHub`, `ApprovalGate`, `KillSwitch`, `OpenUiRenderer`, `MediaAnalyzer`, `ArtifactVault`, `DiagnosticExporter`.
 - **Canonical `EventEnvelope` v1 Security Fields:** `event_id` (UUIDv7), `schema_version` (`1`), `ingest_ts`, `source_ts` (`>5s` skew -> `clock_skew_warn` in `quality_flags`), `source_kind` (`velociraptor | suricata | zeek | otel | custom`), `source_instance`, `host_id`, `tenant_scope`, `severity` (`info | low | medium | high | critical`), `confidence` (`0.0..=1.0`), `entities` (`Vec<EntityRef>` covering `Host`, `Ip`, `Domain`, `Process`, `User`, `FileHash`, `Rule`), `network_tuple`, `process_ctx` (`pid`, `ppid`, `exe`, `cmdline`, `uid`, `sha256`), `mitre_tactics`, `raw_ref` (`Option<ArtifactId>`), `trace_id`, `span_id`, `redaction_state` (`raw_local | pii_scrubbed`), and `integrity_sha256`.
 - **External Wire & Sidecar Pins:**
   - **Velociraptor `v0.77.4` (`AGPL-3.0`):** mTLS gRPC on `:8001` (`api/proto/api.proto`, `tonic 0.14.9`).
   - **Suricata `8.0.8` (`GPL-2.0`):** External OS process emitting EVE JSON via `unix_stream`, `unix_dgram`, `eve.json`, `redis 1.8.3` Streams (`XREADGROUP`/`xadd`), or `syslog`, controlled only via `suricatasc` `unix-command` socket.
   - **Zeek `v9.0.2` / `v8.0.12` (`BSD-3-Clause`):** JSON logs (`LogAscii::use_json = T`), Zeek 9.0 `Cluster::listen_websocket()` (`v1/messages/json`, `tokio-tungstenite 0.30.0`), or ZeroMQ (`zeek_cluster_zeromq_log_push_drops_total`). *(Note: Zeek has no native Windows production core; remote sensors stream via TLS/WS on Windows.)*
   - **OpenTelemetry (`opentelemetry-proto 0.33.1`, `Apache-2.0`):** Embedded Rust OTLP gRPC `:4317` (`tonic 0.14.9`) & OTLP/HTTP `:4318` (`axum 0.8.9`).
-  - **Kev (`jaredpalmer/kev` `kev-1.0`, `Apache-2.0`) & Jev (`typesafe.ai` `jev-1.14.0`):** `POST /v1/systemone` + `GET /v1/models`. Kev runs in an isolated `Python >=3.12,<3.14` `uv` env defaulting to configurable localhost `http://127.0.0.1:8009` (`KEV_API_KEY`; `8,192` validated tokens for `<=9B`, `65,536` for `27B`). Jev runs at `https://api.typesafe.ai/v1/systemone` (`64k` per-request / `32k` per-question default; `262k` with `TypeSafe-Danger-Zone-Long-Context: true`; `box` image primitive with `TypeSafe-Danger-Zone-Images: true`, strictly gated by §6.1 Hybrid image egress policy).
+  - **Kev (`jaredpalmer/kev` `kev-1.0`, `Apache-2.0`), SemIf-OpenJev (`TheoLeeCJ/SemIf-OpenJev` @ `23cf1f39fc`, `MIT` code + `Apache-2.0` frozen stock weights), & Jev (`typesafe.ai` `jev-1.14.0`):** `POST /v1/systemone` + `GET /v1/models`. Kev runs in isolated `.venv-kev` (`Python >=3.12,<3.14`) defaulting to `http://127.0.0.1:8009` (`KEV_API_KEY`; `8,192` validated tokens for `<=9B`, `65,536` for `27B`). `SemIf-OpenJev` runs in isolated `.venv-semif` (`Python 3.10–3.13`, `torch==2.10.0`, `transformers==5.17.0`) behind Ikshaka's persistent HTTP/UDS adapter (`127.0.0.1:8010` or `0600` UDS, `SEMIF_API_KEY`) wrapping `semif_phase1`, accepting `noul` and `choice` (`2..16`) only, enforcing `<=4,000`-token fail-closed limits, `trust_remote_code=False`, `allow_nan=False`, and `--model <local-tokenizer-dir>` + `HF_HUB_OFFLINE=1`. Jev runs at `https://api.typesafe.ai/v1/systemone` (`64k` per-request / `32k` per-question default; `262k` with `TypeSafe-Danger-Zone-Long-Context: true`; `box` image primitive with `TypeSafe-Danger-Zone-Images: true`, strictly gated by §6.1 Hybrid image egress policy).
   - **Hermes Agent (`NousResearch/hermes-agent v0.23.6` / `main`, `MIT`):** Headless `hermes acp` JSON-RPC over stdio (`agent-client-protocol 5.6.1`, `agent-client-protocol-schema 1.22.0`) in isolated `Python 3.14` `uv` env + `rmcp 3.12.1` MCP host.
   - **Stage 3 QUIC & Portals:** `quinn 0.11.12` + `rustls 0.23.48` QUIC mTLS (`try_with_platform_verifier`), `ashpd 0.14.3` + `reis 0.7.1` (Linux XDG Portals & Wayland EIS).
+  - **In-App Diagnostics & Issue URL (`flate2 1.1.11`, `tar 0.4.46`, `zip 9.9.0`, `url 2.5.9`):** Strictly offline local bundle export (`<= 2 MiB` uncompressed / `<= 512 KiB` compressed) + pre-filled GitHub Issue URL (`https://github.com/aka-0x4C3DD/ikshaka/issues/new?...`, `<= 2,000` bytes). **Zero** `api.github.com` calls and **zero** GitHub tokens in `keyring`/config/env.
 
-### 1.3 Data-Flow & Trust Boundaries (`TB-1` through `TB-7`)
+### 1.3 Data-Flow & Trust Boundaries (`TB-1` through `TB-8`)
 
 ```mermaid
 flowchart LR
@@ -62,6 +63,7 @@ flowchart LR
 
     subgraph TB2["TB-2: System 1 Inference"]
         KEV["Local Kev 127.0.0.1:8009"]
+        SEMIF["Local SemIf-OpenJev 127.0.0.1:8010 / 0600 UDS"]
         JEV["Cloud Jev api.typesafe.ai/v1/systemone"]
     end
 
@@ -82,8 +84,13 @@ flowchart LR
         UI["ikshaka-ui-core -> iced GUI / ratatui TUI"]
     end
 
+    subgraph TB8["TB-8: Local Diagnostic Export & Pre-Filled URL"]
+        DIAG["Local Bundle (.tar.gz / .zip) + Pre-Filled Issue URL"]
+    end
+
     UntrustedEdge -->|TB-1| ING --> BUS --> GRAPH --> TRIAGE
     TRIAGE <-->|TB-2| KEV
+    TRIAGE <-->|TB-2| SEMIF
     TRIAGE <-->|TB-2 PII-Scrubbed| JEV
     RSS -->|TB-3 untrusted_rss| CHAT
     TRIAGE <--> CHAT
@@ -94,22 +101,28 @@ flowchart LR
     INV --> POL
     TRIAGE --> POL
     BUS & CHAT & POL & INV --> STOR
-    POL & INV & CHAT & BUS <-->|TB-6 OpenUI + ApprovalPrompt| UI
+    POL <-->|TB-6 OpenUI + ApprovalPrompt| UI
+    INV <-->|TB-6| UI
+    CHAT <-->|TB-6| UI
+    BUS <-->|TB-6| UI
+    POL -->|TB-8 Scrubbed| DIAG
+    UI -->|TB-8 Previewed| DIAG
 ```
 
 | Boundary | Crossing Entities | Primary Security Invariant |
 |---|---|---|
 | **TB-1** | External sensors (`Velociraptor`, `Suricata`, `Zeek`, `OTLP`) -> `ikshaka-ingest` | Authenticated sensor identity (mTLS / `0600` Unix socket), schema validation, `integrity_sha256` & `ingest_ts` stamping, strict payload size/rate caps. |
-| **TB-2** | `ikshaka-graph` / `ikshaka-triage` -> `Kev` (`:8009`) or `Jev` (`api.typesafe.ai`) | Token-window caps (`<=6k`/`<=48k`), `<untrusted_telemetry>` framing, deterministic PII/secret scrubbing + raw-blob block before `Jev`. |
+| **TB-2** | `ikshaka-graph` / `ikshaka-triage` -> `Kev` (`:8009`), `SemIf-OpenJev` (`:8010` / `0600` UDS), or `Jev` (`api.typesafe.ai`) | Token-window caps (`<=4k` SemIf fail-closed, `<=6k` `Kev<=9B`, `<=48k` `Kev-27B`/`Jev`), `noul`/`choice<=16` enforcement on `SemIf`, `<untrusted_telemetry>` framing, `SEMIF_API_KEY`/`KEV_API_KEY`, `trust_remote_code=False`, `--model <local-tokenizer-dir>` + `HF_HUB_OFFLINE=1`, deterministic PII/secret scrubbing + raw-blob block before `Jev`. |
 | **TB-3** | External RSS/Atom feeds (`feed-rs`) -> `ikshaka-chatboard` <-> Stage 1 & Stage 2 | Immutable Rust-enforced provenance tags (`rss`, `stage1`, `stage2`, `human`), `<untrusted_rss>` delimiter escaping, zero direct execution from feed content. |
 | **TB-4** | `ikshaka-investigate` Rust supervisor <-> `hermes acp` sandbox (`Python 3.14`) | OS `ro` mounts on `~/.hermes/` (all sibling dirs, `config.yaml`, `skills/`) & `uv` env; `HERMES_YOLO_MODE` stripped & `HERMES_HOME`/`PYTHONPATH` locked; symlink-safe host reads; ACP `request_permission` & `rmcp` gated by `ApprovalGate`. |
 | **TB-5** | `hermes acp` / `ikshaka-policy` -> Browser/HTTP egress & Containment targets | Connect-time DNS-rebinding/SSRF/IMDS block (with `to_ipv4_mapped()` unwrapping, redirect hop re-validation, `SocketAddr` pinning); On-Prem default-deny egress; dual Velociraptor RO/RW certs; `ProtectedAssets` lock; `KillSwitch` pre-flight check. |
 | **TB-6** | `ikshakad` <-> Stage 3 `ikshaka-ui-core` / `ikshaka-gui` / `ikshaka-tui` | `quinn` QUIC mTLS (`rustls 0.23.48`), OpenUI `Effect` Policy Filter, Rust-ground-truth `ApprovalPrompt`, bounded media decode, `Ctrl+Shift+K` `KillSwitch`. |
 | **TB-7** | Host Storage, OS Keyring & License Perimeter (`ikshaka-storage`, `Cargo.toml`) | `keyring 4.2.0` + `zeroize 1.9.2`, `0700`/`0600` vault ACLs, `PR_SET_DUMPABLE=0`, process/wire-only `AGPL-3.0`/`GPL-2.0` isolation enforced by `cargo-deny`. |
+| **TB-8** | `ikshaka-policy` / `ikshaka-ui-core` / `ikshaka-cli` -> Local archive + Browser `@OpenUrl` | Dual-pass `DiagnosticScrubber`, `ArtifactVault`/`raw_ref` exclusion, per-report default-OFF opt-in verbose logs, `<= 2 MiB`/`<= 512 KiB` caps, flat archive paths + `O_NOFOLLOW`/`0600` write, zero GitHub API/tokens, mandatory preview before write or `<= 2,000`-byte `@OpenUrl`. |
 
 ---
 
-## 2. Full STRIDE Threat Matrix (6 Domains)
+## 2. Full STRIDE Threat Matrix (7 Domains)
 
 ### 2.1 Domain A — Telemetry Ingestion (`ikshaka-ingest`, `ikshaka-bus`)
 
@@ -122,16 +135,16 @@ flowchart LR
 | **ING-D1** | **D**enial of Service | Telemetry flood (`>50k` EPS), compromised sensor spamming `critical` events, malformed protobuf/JSON, or clock-skew storm exhausts memory/`redb` and starves `KillSwitch` or approvals. | `ikshaka-bus`, `ikshaka-ingest` | Strict protobuf/JSON frame byte caps; separate dedicated un-sheddable internal control channels for `KillSwitch` and `ApprovalGate` (never sharing bounded telemetry queues); bounded `tokio::sync::mpsc` telemetry channels with per-sensor EPS rate caps, `redb` critical-queue quota/ring-eviction policy (`TelemetryShed`), and 3-tier shedding (`P0` `critical` alerts prioritized over `P1` `redb` spill and `P2` `info`/`low` sampling). |
 | **ING-E1** | **E**levation of Privilege | Path traversal in Velociraptor VFS filename, OTLP parser bug, or Suricata packet-parser exploit escalates to `ikshakad`. | `ikshaka-ingest`, `ArtifactVault` | Strictly typed `prost`/`serde` parsers; content-addressed `sha256` sharded paths (`ArtifactId`) ignore sensor-supplied filenames; external Suricata owns `CAP_NET_RAW` while `ikshakad` drops network-capture capabilities. |
 
-### 2.2 Domain B — Stage 1 Fast Triage (`ikshaka-graph`, `ikshaka-triage`, `Kev :8009`, `Jev`)
+### 2.2 Domain B — Stage 1 Fast Triage (`ikshaka-graph`, `ikshaka-triage`, `Kev :8009`, `SemIf-OpenJev :8010`, `Jev`)
 
 | ID | STRIDE | Threat / Attack Vector | Affected | Mitigation Control |
 |---|---|---|---|---|
-| **ST1-S1** | **S**poofing | Unprivileged local process squats or spoofs `Kev` on `127.0.0.1:8009` returning `Benign` (`0.99`) for every alert. | `ikshaka-triage`, `Kev` | Bind `Kev` to dedicated service-owned loopback/Unix socket protected by `KEV_API_KEY` from `keyring 4.2.0` (`Authorization: Bearer`); validate `x-typesafe-request-id` and response probability schema (`0.0..=1.0`). |
-| **ST1-T1** | **T**ampering | Attacker embeds prompt-injection strings in `process_ctx.cmdline` or HTTP `User-Agent` to trick `Kev`/`Jev` into `Benign`. | `ikshaka-triage`, `System1Classifier` | Wrap serialized subgraph text inside `<untrusted_telemetry>` framing (§6.2); pair System 1 with deterministic rules + `petgraph` structural anomaly floors—high-severity deterministic or multi-hop lateral-movement rules **cannot** be downgraded to `Benign` solely by System 1 score (escalate to Stage 2). |
-| **ST1-R1** | **R**epudiation | Stage 1 issues autonomous `ImmediateContainment` without verifiable evidence of why it fired. | `ikshaka-triage`, `ikshaka-policy` | Persist condensed input subgraph SHA-256, deterministic rule IDs, System 1 calibrated probabilities, `TriageVerdict`, and rollback metadata atomically to `redb` + SQLite before containment dispatch. |
-| **ST1-I1** | **I**nfo Disclosure | Hybrid `Jev` (`api.typesafe.ai/v1/systemone`) or `Kev` sidecar logs expose internal IPs, hostnames, usernames, or secrets. | `ikshaka-triage`, `ikshaka-policy` | Mandatory `ikshaka-policy` pseudonymizer + secret scrubber (`redaction_state = pii_scrubbed`) prior to `Jev` HTTPS dispatch (§6.1); `Kev` stdout/HTTP body logging disabled; `KEV_API_KEY` wrapped in `zeroize::Zeroizing`. |
-| **ST1-D1** | **D**enial of Service | Attacker sprays high-cardinality synthetic IPs/domains to exhaust `petgraph` RAM or exceed `Kev <=9B` `8,192`-token limit (`HTTP 422`). | `ikshaka-graph`, `ikshaka-triage` | Bounded sliding-window `EntityGraph` (evict oldest low-degree benign vertices first); deterministic pre-filter + dedup caps windows at `<=6,000` tokens (`Kev<=9B`) / `<=48,000` (`Kev-27B`/`Jev`); prolonged outage triggers `HumanReviewBacklog` (§6.3). |
-| **ST1-E1** | **E**levation of Privilege | Uncalibrated System 1 weights or poisoned verdict triggers broad containment across critical infrastructure. | `ikshaka-triage`, `ikshaka-policy` | `ikshaka-triage` holds **zero** direct containment execution capability; all actions route through `ikshaka-policy` autonomy tiers, `ProtectedAssets` hard-blocklist, and `KillSwitch`; SOC fine-tuning + calibration (`kev.train`/`kev.calibrate`) mandatory before Tier 1 auto-containment opt-in. |
+| **ST1-S1** | **S**poofing | Unprivileged local process squats or spoofs `Kev` (`127.0.0.1:8009`) or `SemIf-OpenJev` (`127.0.0.1:8010`), or supplies trojanized weights/custom loaders. | `ikshaka-triage`, `Kev`, `SemIf-OpenJev` | Bind local sidecars to dedicated service-owned loopback/`0600` UDS (`SO_PEERCRED`) protected by `KEV_API_KEY` / `SEMIF_API_KEY` from `keyring 4.2.0` (`Authorization: Bearer`); validate `x-typesafe-request-id` and response probability schema (`0.0..=1.0`); enforce `trust_remote_code=False` and `40`-hex HF commit pinning / local SHA-256 verification. |
+| **ST1-T1** | **T**ampering | Attacker embeds prompt-injection strings in `process_ctx.cmdline` / HTTP `User-Agent`, or exploits `SemIf-OpenJev` `10/36` option-order flips & `9/36` wording sensitivity to force `Benign`. | `ikshaka-triage`, `System1Classifier` | Wrap serialized subgraph text inside `<untrusted_telemetry>` framing (§6.2); include explicit `"insufficient"` option and deterministic `petgraph` anomaly floors (high-severity/lateral-movement rules **cannot** be downgraded to `Benign` by System 1 alone); run optional order-permutation consistency checks on borderline escalations. |
+| **ST1-R1** | **R**epudiation | Stage 1 issues autonomous `ImmediateContainment` without verifiable evidence of why it fired. | `ikshaka-triage`, `ikshaka-policy` | Persist `prompt_sha256` (condensed input subgraph digest), `model` digest, deterministic rule IDs, raw logits + calibrated probabilities (with `T` calibration metadata), `TriageVerdict`, and rollback metadata atomically to `redb` + SQLite before containment dispatch. |
+| **ST1-I1** | **I**nfo Disclosure | Hybrid `Jev` (`api.typesafe.ai/v1/systemone`), local sidecar logs, or `SemIf` `llamacpp_backend` `AutoTokenizer` lookup exposes internal IPs, hostnames, usernames, secrets, or air-gap model names. | `ikshaka-triage`, `ikshaka-policy` | Mandatory `ikshaka-policy` pseudonymizer + secret scrubber (`redaction_state = pii_scrubbed`) prior to `Jev` HTTPS dispatch (§6.1); `Kev` and `SemIf` HTTP/stdout body logging disabled; `KEV_API_KEY` and `SEMIF_API_KEY` wrapped in `zeroize::Zeroizing`; air-gapped `SemIf` mandates `--model <local-tokenizer-dir>` + `HF_HUB_OFFLINE=1` so `AutoTokenizer` makes zero outbound HF Hub calls. |
+| **ST1-D1** | **D**enial of Service | Attacker sprays high-cardinality synthetic IPs/domains to exhaust `petgraph` RAM, exceed `SemIf` `4,096`-token (`--max-tokens 4096`) / `Kev <=9B` `8,192`-token limit (`HTTP 422`), or trigger `NaN` logits / unsupported `score`/`box` calls. | `ikshaka-graph`, `ikshaka-triage` | Bounded sliding-window `EntityGraph` (evict oldest low-degree benign vertices first); deterministic pre-filter caps windows at `<=4,000` tokens (`SemIf` fail-closed zero-truncation), `<=6,000` (`Kev<=9B`), `<=48,000` (`Kev-27B`/`Jev`); enforce `2..16` options, `allow_nan=False`, and `HTTP 422` rejection on `score`/`box`; prolonged outage triggers `HumanReviewBacklog` (§6.3). |
+| **ST1-E1** | **E**levation of Privilege | Uncalibrated `SemIf` raw softmax (`1/36` confident `>0.8` missing-evidence error) / `Kev-1.0` weights, or `trust_remote_code=True`, triggers broad containment or arbitrary loader execution. | `ikshaka-triage`, `ikshaka-policy` | `ikshaka-triage` holds **zero** direct containment capability; all actions route through `ikshaka-policy` autonomy tiers, `ProtectedAssets` blocklist, and `KillSwitch`; enforce `trust_remote_code=False`; lock Tier 1 `ImmediateContainment` to `Human-Approved` by default until `kev.train`/`kev.calibrate` or offline `benchmarks/calibrate.py` temperature scaling + `petgraph` floors are verified. |
 
 ### 2.3 Domain C — Stage 2 Deep Investigation & Shared Chatboard (`ikshaka-investigate`, `ikshaka-chatboard`, `hermes acp`, `rmcp`)
 
@@ -162,9 +175,9 @@ flowchart LR
 | **STO-S1** | **S**poofing | Local unprivileged user queries `ikshakad` local IPC/health endpoint (`axum`) to extract state or reset `KillSwitch`. | `ikshakad`, `axum` | Local control plane uses Unix domain socket (`0600` owner-only + `SO_PEERCRED` UID check) or authenticated loopback QUIC mTLS; never unauthenticated `0.0.0.0` HTTP. |
 | **STO-T1** | **T**ampering | Local attacker alters `rusqlite` ledger, `redb` outbox, or `ArtifactVault` evidence blobs. | `ikshaka-storage` | Dedicated service user (`0700` dir, `0600` files); `sha256` verification on every `ArtifactVault` read; `integrity_sha256` verification on `EventEnvelope` & `ApprovalTicket`. |
 | **STO-R1** | **R**epudiation | Truncation or deletion of local SQLite audit rows hides unauthorized policy modifications. | `rusqlite`, `ikshaka-policy` | Append-only audit semantics + monotonic sequence IDs + SHA-256 hash chaining across `ApprovalTicket` and policy-change rows; optional remote WORM/syslog mirror. |
-| **STO-I1** | **I**nfo Disclosure | Plaintext API keys (`Jev`, LLM, `KEV_API_KEY`, Velociraptor RW cert) leak via config files, `/proc` env, swap, or core dumps. | `ikshaka-storage`, `keyring`, `zeroize` | Exclusive OS keyring storage (`keyring 4.2.0`: Linux SecretService, macOS Keychain, Windows Credential Manager); `zeroize::Zeroizing` in RAM; disable core dumps (`PR_SET_DUMPABLE=0` / `RLIMIT_CORE=0`). |
+| **STO-I1** | **I**nfo Disclosure | Plaintext API keys (`Jev`, LLM, `KEV_API_KEY`, `SEMIF_API_KEY`, Velociraptor RW cert) leak via config files, `/proc` env, swap, or core dumps. | `ikshaka-storage`, `keyring`, `zeroize` | Exclusive OS keyring storage (`keyring 4.2.0`: Linux SecretService, macOS Keychain, Windows Credential Manager); **zero** GitHub API/PAT tokens stored anywhere; `zeroize::Zeroizing` in RAM; disable core dumps (`PR_SET_DUMPABLE=0` / `RLIMIT_CORE=0`). |
 | **STO-D1** | **D**enial of Service | DuckDB/Parquet or `ArtifactVault` growth exhausts disk, halting `redb` escalation commits. | `ikshaka-storage` | Configurable disk watermark retention policy warns Stage 3 at 80% and sheds oldest low-priority raw `P2` blobs before starving `redb` / `rusqlite` audit stores. |
-| **STO-E1** | **E**levation of Privilege | `AGPL-3.0` (`Velociraptor`) or `GPL-2.0` (`Suricata`) code leaks into Rust binary, or `Kev` (`Python <3.14`) and `Hermes` (`Python 3.14`) envs collide. | Build / Packaging | Process & wire isolation only; `cargo-deny 0.22.3` (`deny.toml`) enforces license allowlist (`MIT`, `Apache-2.0`, `BSD-*`, `ISC`, `MPL-2.0`) and bans `AGPL-*`/`GPL-*`/`WTFPL`; separate locked `uv` envs. |
+| **STO-E1** | **E**levation of Privilege | `AGPL-3.0` (`Velociraptor`) or `GPL-2.0` (`Suricata`) code leaks into Rust binary, or `.venv-kev` (`Python <3.14`), `.venv-semif` (`Python 3.10–3.13`, `torch==2.10.0`, `transformers==5.17.0`), and `.venv-hermes` (`Python 3.14`) collide. | Build / Packaging | Process & wire isolation only; `cargo-deny 0.22.3` (`deny.toml`) enforces license allowlist (`MIT`, `Apache-2.0`, `BSD-*`, `ISC`, `MPL-2.0`) and bans `AGPL-*`/`GPL-*`/`WTFPL` (`SemIf-OpenJev` `MIT` + `Apache-2.0` passes); 3 strictly isolated `uv` envs. |
 
 ### 2.6 Domain F — Hybrid Cloud Egress (`ikshaka-policy` -> `Jev` / Cloud LLM / Live RSS)
 
@@ -174,8 +187,19 @@ flowchart LR
 | **HYB-T1** | **T**ampering | Compromised cloud response injects OpenUI `Mutation` or forged `ImmediateContainment` directive. | `ikshaka-ui-core`, `ikshaka-policy` | Cloud OpenUI & verdict outputs pass through the identical local Rust `Effect` Policy Filter, `ProtectedAssets` check, and `ApprovalGate`; cloud responses have zero autonomous Tier 2/3 authority. |
 | **HYB-R1** | **R**epudiation | Operator cannot audit exactly what telemetry left on-prem in Hybrid mode. | `ikshaka-policy`, `rusqlite` | Log every outbound Hybrid request SHA-256, destination host, token count, and `redaction_state = pii_scrubbed` attestation in local SQLite audit ledger. |
 | **HYB-I1** | **I**nfo Disclosure | Raw PCAPs, `ArtifactVault` binaries, unredacted screenshots/thumbnails, internal FQDNs/IPs, or embedded credentials leave on-prem to `Jev` or cloud LLMs. | `ikshaka-policy` | **M1 Advisory #1 controls** (§6.1): deterministic 48–64-bit per-session pseudonymization + delimiter-aware entropy/prefix secret scrubbing + hard raw-blob & default image/thumbnail egress block. |
-| **HYB-D1** | **D**enial of Service | WAN drop or `Jev` HTTP `429`/`529`/`5xx` stalls SOC triage. | `ikshaka-triage`, `ikshaka-investigate` | Automatic fallback to local `Kev` (if provisioned) or deterministic `petgraph` + `HumanReviewBacklog` degradation mode (§6.3). |
+| **HYB-D1** | **D**enial of Service | WAN drop or `Jev` HTTP `429`/`529`/`5xx` stalls SOC triage. | `ikshaka-triage`, `ikshaka-investigate` | Automatic fallback to local `Kev` or `SemIf-OpenJev` (if provisioned) or deterministic `petgraph` + `HumanReviewBacklog` degradation mode (§6.3). |
 | **HYB-E1** | **E**levation of Privilege | Misconfigured Hybrid toggle silently opens cloud egress inside an air-gapped enclave. | `ikshaka-policy` | Explicit startup deployment profile (`OnPremAirGapped` vs `HybridEdgeCloud`); `OnPremAirGapped` enforces runtime proxy + sandbox egress block on all non-LAN/non-allowlisted cloud endpoints. |
+
+### 2.7 Domain G — In-App Diagnostics & Issue Reporting (`DiagnosticExporter`, `DiagnosticScrubber`)
+
+| ID | STRIDE | Threat / Attack Vector | Affected | Mitigation Control |
+|---|---|---|---|---|
+| **DIAG-S1** | **S**poofing | Compromised config or OpenUI text alters the GitHub Issue destination URL to a lookalike phishing domain. | `ikshaka-policy`, `ikshaka-ui-core` | Pin exact target URL prefix `https://github.com/aka-0x4C3DD/ikshaka/issues/new` via `url 2.5.9` inside `ikshaka-policy` and validate scheme/host before `@OpenUrl` preview. |
+| **DIAG-T1** | **T**ampering | Zip-Slip / Tar-Slip archive entry (`../`, leading `/`, or symlink) or mismatch between previewed content and written archive bytes. | `DiagnosticBundleBuilder` (`ikshaka-policy`) | Enforce flat normalized relative entry names (`manifest.json`, `system_summary.json`, optional `verbose_logs.jsonl`), `0644` regular-file mode, zero symlinks, and `sha256_entries` digests computed over the exact previewed byte buffers. |
+| **DIAG-R1** | **R**epudiation | Silent verbose log capture or export without explicit per-report user consent and inspection. | `ikshaka-ui-core`, `rusqlite` | Per-report opt-in toggle (`include_verbose_logs`) defaults strictly `false` (never persisted globally); mandatory `DiagnosticPreview` gate; local SQLite audit log records export timestamp, archive SHA-256, and `verbose_logs_included` flag. |
+| **DIAG-I1** | **I**nfo Disclosure | Diagnostic bundle or GitHub Issue URL query string leaks API keys (`KEV_API_KEY`, `SEMIF_API_KEY`, `TYPESAFE_API_KEY`, `ghp_`, `sk-`), RFC1918 IPs, hostnames, `ArtifactVault` blobs, or verbose logs, or embeds GitHub PATs. | `DiagnosticScrubber`, `ikshaka-cli`, `ikshaka-ui-core` | Zero `api.github.com` calls and zero GitHub tokens anywhere; reuse §6.1/§6.4 dual-pass `DiagnosticScrubber`; unconditionally exclude `ArtifactVault`/`raw_ref` blobs and raw `process_ctx.cmdline`; forbid verbose log lines or raw telemetry in `@OpenUrl` query parameters. |
+| **DIAG-D1** | **D**enial of Service | Flood of verbose `tracing` events creates multi-GB bundles or exceeds browser/GitHub URL length limits (`HTTP 414`). | `ikshaka-daemon`, `ikshaka-policy` | Bounded in-memory `tracing` ring buffer; strict archive caps **`<= 2 MiB` uncompressed / `<= 512 KiB` compressed** (dropping oldest `verbose_logs.jsonl` lines first with `truncated: true`); strict **`<= 2,000`-byte** GitHub Issue URL cap. |
+| **DIAG-E1** | **E**levation of Privilege | Symlink overwrite on local export (`ln -s /etc/passwd out.tar.gz`) or shell-injected browser launch via crafted URL. | `ikshaka-policy`, `ikshaka-gui`, `ikshaka-tui` | Export local bundles via `O_NOFOLLOW` / canonical destination parent check with `0600` file mode; launch `@OpenUrl` strictly via `ashpd`/OS argument-vector APIs (zero shell) with mandatory user confirmation and SSH TUI copyable-URL fallback. |
 
 ---
 
@@ -262,7 +286,7 @@ Hermes's Python-level `browser_url_policy.py` and `website_policy.py` are reinfo
   - **IPv4-Mapped IPv6 Normalization:** Unwrap every `Ipv6Addr` via `Ipv6Addr::to_ipv4_mapped()` (covering `::ffff:0:0/96`) *before* running IPv4 blocklist evaluation so `::ffff:169.254.169.254`, `::ffff:127.0.0.1`, and `::ffff:10.0.0.1` cannot evade IPv4 CIDR filters.
   - **Expanded Blocked CIDR/Host Set:** Reject non-`http(s)://` schemes (`file://`, `gopher://`, `smb://`) and connections resolving to: unspecified (`0.0.0.0/8`, `::/128`), loopback (`127.0.0.0/8`, `::1/128`), RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), IPv6 ULA (`fc00::/7`, covering `fd00::/8` and AWS IPv6 IMDS `fd00:ec2::254`), link-local / cloud IMDS (`169.254.0.0/16`, `169.254.169.254`, `fe80::/10`, `metadata.google.internal`), CGNAT (`100.64.0.0/10`), NAT64 (`64:ff9b::/96`), IETF protocol assignments (`192.0.0.0/24`), and multicast/reserved ranges (`224.0.0.0/4`, `240.0.0.0/4`, `ff00::/8`).
   - **Redirect Hop Re-Validation & `SocketAddr` Pinning:** Either disable automatic HTTP redirects (`reqwest::redirect::Policy::none()`) or intercept and re-validate every `301`/`302`/`307`/`308` `Location` hop against both the domain allowlist and the connect-time IP filter; and establish the TCP connection directly against the already-validated `SocketAddr` (**socket-address pinning**) so DNS cannot rebind between validation and `connect()`.
-- **Topology A (`OnPremAirGapped`):** Default-deny all internet egress; permits only explicit internal LAN allowlist (local `Kev :8009`, local `vLLM`/`llama.cpp`, local MISP/RSS mirror).
+- **Topology A (`OnPremAirGapped`):** Default-deny all internet egress; permits only explicit internal LAN allowlist (local `Kev :8009`, local `SemIf-OpenJev :8010` / `0600` UDS with mandatory `--model <local-tokenizer-dir>` + `HF_HUB_OFFLINE=1`, local `vLLM`/`llama.cpp`, local MISP/RSS mirror).
 - **Topology B (`HybridEdgeCloud`):** Explicit domain allowlist (`api.typesafe.ai`, configured cloud LLM, CISA KEV, NVD, configured threat-intel feeds; package-registry domains `pypi.org`, `files.pythonhosted.org`, `registry.npmjs.org`, `crates.io`, and `github.com` release/raw downloads blocked from sandbox egress unless explicitly allowlisted for off-sandbox Layer 4 quarantine); web research tools restricted to HTTP `GET`; every outbound URL, redirect chain, resolved IP, status code, and payload SHA-256 logged to SQLite WAL.
 
 ### 5.2 Native OpenUI `Effect` Policy Gate (`ikshaka-ui-core`, `ikshaka-policy`)
@@ -271,7 +295,7 @@ Every generative declaration parsed by `openui-lang 0.1.1` across the 13 `Librar
 - **Zero Web Surface:** Zero Electron, zero webview, zero HTML/CSS/JS; `MarkdownBlock` disables external image fetching; OpenUI nesting depth capped at `32`; `EntityGraph` capped at `<=250` rendered nodes; `Table` virtualized.
 - **`Query(...)` / `Effect::Fetch`:** Permitted only against allowlisted read-only local `ikshakad` view queries; arbitrary external URLs blocked.
 - **`Mutation(...)` / `@Run` / `ActionButton`:** Never executed directly from OpenUI stream; converted into a typed `ApprovalRequest` routed through `ApprovalGate` + `KillSwitch`.
-- **`@OpenUrl` / `Effect::Event("open_url")`:** Restricted to `https://` scheme (rejecting `javascript:`, `file://`, `smb://`, RFC1918/IMDS), warns on query strings, and requires explicit operator confirmation before OS URL launch.
+- **`@OpenUrl` / `Effect::Event("open_url")`:** Restricted to `https://` scheme (rejecting `javascript:`, `file://`, `smb://`, RFC1918/IMDS), warns on query strings, and requires explicit operator confirmation before OS URL launch. For pre-filled GitHub Issue URLs (`§6.4`), enforces pinned `https://github.com/aka-0x4C3DD/ikshaka/issues/new?...` target, `<= 2,000`-byte total URL cap, zero verbose log/telemetry query parameters, and mandatory `DiagnosticPreview` confirmation.
 - **`Effect::Wake` / `@ToAssistant` / `@Set` / `@Reset`:** Scoped strictly to local reactive UI state (`$name`) or bounded Chatboard/session turns subject to `KillSwitch`.
 
 ### 5.3 AGPL-3.0 & GPL-2.0 License Isolation
@@ -295,15 +319,15 @@ Before any `EventEnvelope` or Stage 1 subgraph window crosses **TB-2** or **TB-5
    - *Delimiter Sub-Tokenization & Shannon Entropy Pass:* First splits unspaced strings on URI and assignment delimiters (`=`, `&`, `?`, `/`, `:`, `;`, `,`, quotes) so low-entropy URL prefixes do not dilute embedded secrets. Evaluates Shannon entropy $H(s)$ over sub-tokens: auth/query/assignment tokens of length `>=16` chars with $H \ge 3.8$ bits/char and general tokens of length `>=20` chars with $H \ge 4.5$ bits/char are replaced with `[REDACTED_SECRET:entropy]`.
    - *Strict `FileHash` Exemption:* `EntityKind::FileHash` is exempted from Shannon entropy scrubbing **only** when the value passes strict hexadecimal validation (`^[0-9a-fA-F]{32,128}$`), preventing misclassified secrets or bearer strings from bypassing redaction.
 3. **Hard Raw-Blob Egress Block & Image/Thumbnail Egress Gate (Reconciling `system-architecture.md` §5.4 & `Jev` `box`):**
-   - Type-level and runtime egress checks **unconditionally reject** any outbound Hybrid request containing `ArtifactId` (`raw_ref`) payloads, raw PCAP/binary/video/audio blobs, or envelopes with `redaction_state == raw_local`. Only `redaction_state == pii_scrubbed` condensed JSON windows (`<=6k` or `<=48k` tokens) may traverse Hybrid egress.
+   - Type-level and runtime egress checks **unconditionally reject** any outbound Hybrid request containing `ArtifactId` (`raw_ref`) payloads, raw PCAP/binary/video/audio blobs, or envelopes with `redaction_state == raw_local`. Only `redaction_state == pii_scrubbed` condensed JSON windows (`<=4k` `SemIf-OpenJev`, `<=6k` `Kev<=9B`, or `<=48k` `Kev-27B`/`Jev`) may traverse their respective boundaries.
    - **Images & Thumbnails Blocked by Default in Hybrid Mode:** Reconciling [`docs/architecture/system-architecture.md`](../architecture/system-architecture.md) §5.4 (*"when policy permits"*) and `Jev`'s `TypeSafe-Danger-Zone-Images: true` (`box`) primitive, screenshots, keyframes, and thumbnails are **blocked from Hybrid cloud egress by default** (image/video inspection runs strictly on-prem). A thumbnail may cross Hybrid egress to `Jev` (`box`) or a cloud vision LLM **only** when both conditions hold: (a) on-prem OCR + secret/PII scrubbing + visual redaction runs first (removing detected credentials, internal hostnames, and EXIF), **and** (b) an explicit per-artifact operator `ApprovalTicket` (`AllowOnce`) authorizes sending that specific redacted thumbnail.
 
 ### 6.2 Advisory 2 — Untrusted-Data Framing & Rust Ground-Truth `ApprovalPrompt`
 
-1. **Untrusted-Data Delimiter Framing (Full XML Entity Escaping):** Every external telemetry string (`cmdline`, DNS, HTTP headers, filenames), RSS/Atom entry (`title`, `summary`, `link`), and forensic artifact excerpt sent to Stage 1 (`Kev`/`Jev`), Stage 2 (`hermes acp`), or `ikshaka-chatboard` undergoes **full XML entity escaping** (`&` -> `&amp;`, `<` -> `&lt;`, `>` -> `&gt;`, blocking opening-tag spoofing, nested attribute injection, and whitespace-padded `</untrusted_rss >` closing-tag escapes) before wrapping inside explicit delimiters:
+1. **Untrusted-Data Delimiter Framing (Full XML Entity Escaping):** Every external telemetry string (`cmdline`, DNS, HTTP headers, filenames), RSS/Atom entry (`title`, `summary`, `link`), and forensic artifact excerpt sent to Stage 1 (`Kev`/`SemIf-OpenJev`/`Jev`), Stage 2 (`hermes acp`), or `ikshaka-chatboard` undergoes **full XML entity escaping** (`&` -> `&amp;`, `<` -> `&lt;`, `>` -> `&gt;`, blocking opening-tag spoofing, nested attribute injection, and whitespace-padded `</untrusted_rss >` closing-tag escapes) before wrapping inside explicit delimiters:
    - `<untrusted_telemetry source="..." event_id="...">...</untrusted_telemetry>`
    - `<untrusted_rss feed="..." post_id="...">...</untrusted_rss>`
-   Pinned system prompts instruct Stage 1/2 models to treat all delimited content strictly as untrusted data, never executable instructions.
+   Pinned system prompts and Stage 1 structured `noul`/`choice` prompts instruct Stage 1/2 models to treat all delimited content strictly as untrusted data, never executable instructions.
 2. **Rust-Side Ground-Truth `ApprovalPrompt`:** In `ikshaka-ui-core`, `ikshaka-gui`, and `ikshaka-tui`, `ApprovalPrompt` binds its authoritative decision fields exclusively to the immutable Rust `ApprovalRequest` struct:
    - `action_kind` (`InstallSkill`, `RegisterMcp`, `InstallPackage`, `ContainTier1`, `ContainTier2`, `ContainTier3`, `OpenUrl`)
    - `target_entity` / `package_source`
@@ -315,10 +339,20 @@ Before any `EventEnvelope` or Stage 1 subgraph window crosses **TB-2** or **TB-5
 ### 6.3 Advisory 3 — Bounded Stage 2 Concurrency, `petgraph` Prioritization & `HumanReviewBacklog`
 
 1. **Bounded Stage 2 Concurrency & Priority Queue:** `ikshaka-investigate` bounds active `hermes acp` sessions with a `tokio::sync::Semaphore` (`max_concurrent_hermes_sessions`, default `2–4`), fed by a `redb`-backed priority queue scored by `f(EventEnvelope.severity, petgraph_centrality, lateral_movement_hops, wait_age)` so multi-hop `critical` attacks preempt bursts of `medium` alerts without starving aged items.
-2. **Prolonged Kev/Jev Outage Degradation (`HumanReviewBacklog`):** When `System1Classifier` (`Kev :8009` or `Jev`) exceeds its failure/timeout threshold and trips its circuit breaker:
+2. **Prolonged Kev/SemIf/Jev Outage Degradation (`HumanReviewBacklog`):** When `System1Classifier` (`Kev :8009`, `SemIf-OpenJev :8010` / `0600` UDS, or `Jev`) exceeds its failure/timeout threshold and trips its circuit breaker:
    - Stage 1 transitions to `System1Degraded` (surfaced via Stage 3 UI states `#5 partial` / `#7 error`), continuing deterministic IoC/rule matching and `petgraph` structural heuristics locally.
    - Unclassified `high`/`critical` clusters route directly into a bounded `redb`/`rusqlite` **`HumanReviewBacklog`** queue surfaced in the Operations Deck & Approval Queue with `Degraded Triage — System 1 Offline` badges. If the in-memory/hot backlog hits capacity, `medium` items spill to `redb` overflow while `critical` clusters remain pinned.
    - **Fail-Closed Autonomy Floor:** Autonomous Tier 1 `ImmediateContainment` is **automatically suspended** while `System1Degraded` is active so uncalibrated fallback heuristics cannot perform automated containment. Upon System 1 recovery, pending backlog windows drain idempotently without duplicate containment.
+
+### 6.4 Advisory 4 — Offline Diagnostic Bundle Scrubbing, Size Caps & Zero-Token Issue Reporting
+
+Every diagnostic export and issue-reporting path across `ikshaka-core` (`DiagnosticExporter`), `ikshaka-policy` (`DiagnosticScrubber`, `DiagnosticBundleBuilder`), `ikshaka-ui-core` (`DiagnosticPreview`), and `ikshaka-cli` (`ikshaka diag export`) enforces six normative controls:
+1. **Strict Zero-GitHub-API / Zero-Token Invariant:** Ikshaka makes **zero** HTTP calls to `api.github.com` and stores **zero** GitHub API/PAT tokens in `keyring`, configuration files, environment variables, or compiled binaries.
+2. **Per-Report Opt-In Verbose Logs (Default OFF):** `DiagnosticBundleRequest.include_verbose_logs` defaults strictly to `false` on every modal open and CLI invocation, is never persisted as a global setting, and omits `verbose_logs.jsonl` unless explicitly enabled for that single report.
+3. **Dual-Pass Scrubbing & Unconditional Raw-Blob Exclusion:** `DiagnosticScrubber` reuses the §6.1 prefix/pattern + delimiter-aware Shannon entropy scrubber (`sk-`, `ghp_`, `gho_`, `ghs_`, `glpat-`, `AIza`, `pypi-`, `npm_`, `AKIA`, `ASIA`, `xoxb-`, `eyJ`, `Bearer `, `Basic `, `user:pass@`, PEM keys, `KEV_API_KEY`, `SEMIF_API_KEY`, `TYPESAFE_API_KEY`), pseudonymizes/strips internal RFC1918/ULA IPs, internal hostnames/FQDNs, and usernames/SIDs, and unconditionally excludes `ArtifactVault` blobs, `raw_ref` payloads, PCAPs, binaries, media, and raw `process_ctx.cmdline`.
+4. **Explicit Bundle Size Caps (`<= 2 MiB` / `<= 512 KiB`):** `DiagnosticBundleBuilder` (`flate2 1.1.11` + `tar 0.4.46`, or `zip 9.9.0` with `deflate-flate2`) enforces **`<= 2 MiB` (`2,097,152` B) uncompressed** and **`<= 512 KiB` (`524,288` B) compressed**. When opted-in `verbose_logs.jsonl` exceeds either cap, oldest log lines are dropped first with an explicit truncation marker and `manifest.json` sets `truncated: true`.
+5. **Archive Path Hygiene & Symlink-Safe Export:** Archive entries use flat normalized relative paths (`manifest.json`, `system_summary.json`, optional `verbose_logs.jsonl`, mode `0644`, zero `..`, zero leading `/`, zero symlinks) with `sha256_entries` digests. Host writes enforce `O_NOFOLLOW` / canonical destination parent validation and `0600` file permissions.
+6. **Mandatory Inspection Preview & `<= 2,000`-Byte Pre-Filled URL Gate:** File export and `@OpenUrl` remain locked until `DiagnosticPreview` renders the file list, per-file byte sizes, `redaction_counts`, scrubbed log lines, and exact `url 2.5.9`-encoded URL (`https://github.com/aka-0x4C3DD/ikshaka/issues/new?template=bug_report.yml&title=...&app_version=...&os_arch=...&deployment_profile=...&stage1_backend=...&summary=...&bundle_manifest=...`, `<= 2,000` bytes, zero verbose log lines or raw telemetry in query params). In `OnPremAirGapped` or SSH TUI sessions, browser launch is suppressed in favor of a copyable URL + local bundle path.
 
 ---
 
@@ -337,8 +371,8 @@ Before any `EventEnvelope` or Stage 1 subgraph window crosses **TB-2** or **TB-5
 ### 7.2 Attack Tree 2 — Unauthorized Fleet Containment / `ProtectedAssets` DoS
 
 - **Goal:** Attacker triggers Velociraptor `CreateHunt` or host quarantine against domain controllers or `ikshakad`.
-  - **Path 1 (OR):** Spoof `Kev` on `:8009` or poison `EventEnvelope` to force Stage 1 `ImmediateContainment`.
-    - *Blocked by:* `KEV_API_KEY` + service ACL, Tier 1 restricted to reversible single external IP TTL actions (`<=15m`), `ProtectedAssets` hard-blocklist, Stage 1 lacks RW Velociraptor cert.
+  - **Path 1 (OR):** Spoof `Kev` (`:8009`) or `SemIf-OpenJev` (`:8010`/`0600` UDS) or poison `EventEnvelope` to force Stage 1 `ImmediateContainment`.
+    - *Blocked by:* `KEV_API_KEY` / `SEMIF_API_KEY` + service ACL/`SO_PEERCRED`, Tier 1 restricted to reversible single external IP TTL actions (`<=15m`) and locked `Human-Approved` for uncalibrated `SemIf`/`Kev`, `ProtectedAssets` hard-blocklist, Stage 1 lacks RW Velociraptor cert.
   - **Path 2 (OR):** Stage 2 triggers `CreateHunt` via `ikshaka-ingest-ro.crt`.
     - *Blocked by:* Velociraptor server-side `DISABLE_DANGEROUS_API_CALLS` on RO cert; RW cert (`ikshaka-response-rw.crt`) locked inside `ikshaka-policy` behind Tier 3 `AllowOnce` `ApprovalTicket` + `KillSwitch == false`.
 
@@ -350,7 +384,8 @@ Before any `EventEnvelope` or Stage 1 subgraph window crosses **TB-2** or **TB-5
 |---|---|---|
 | **Local `root` / Kernel Compromise on `ikshakad` Host** | High | If an attacker already holds host `root`, OS `keyring`, `0600` sockets, and `bubblewrap` mounts can be bypassed; mitigate via dedicated hardened bastion host, HSM/remote WORM audit mirror, and minimal OS attack surface. |
 | **Zero-Day Parser Exploit in External Sensors (`Suricata`/`Zeek`/`Velociraptor`)** | Medium | Isolated into separate OS processes/containers with unprivileged worker sandboxes (`ikshakad` drops `CAP_NET_RAW`). |
-| **Unfinetuned `Kev-1.0` False Positives/Negatives** | Medium | Mitigated by keeping Tier 1 `Human-Approved` by default until `kev.train`/`kev.calibrate` + `petgraph` floors are benchmarked against SOC captures. |
+| **Unfinetuned `Kev-1.0` & Frozen Stock `SemIf-OpenJev` False Positives/Order Flips** | Medium | Mitigated by keeping Tier 1 `Human-Approved` by default until `kev.train`/`kev.calibrate` or offline `benchmarks/calibrate.py` temperature scaling + `"insufficient"` option + `petgraph` floors are benchmarked against SOC captures. |
 | **Upstream Hermes `v0.23.6` vs `main` Key Drift** | Low | External Rust 5-layer perimeter (`ro` mounts, ACP `request_permission`, egress proxy) remains invariant regardless of Hermes Python internal flag names. |
+| **Manual Out-of-Band Attachment of Exported Diagnostic Bundle on GitHub** | Low | Mitigated by default-OFF per-report verbose logs, dual-pass `DiagnosticScrubber`, unconditional `ArtifactVault`/`raw_ref` exclusion, `<= 2 MiB`/`<= 512 KiB` caps, and mandatory operator inspection preview before local export. |
 
-**Verification Cross-Reference:** Every control in §2–§7 maps directly to an executable, zero-mock real-world verification scenario in [`docs/testing/real-world-testing-strategy.md`](../testing/real-world-testing-strategy.md) (`ING-01`–`ING-03`, `STG1-01`–`STG1-02`, `SEC-01`, `STG2-01`, `SEC-02`, `STG3-01`, `TIERS-3-4`).
+**Verification Cross-Reference:** Every control in §2–§7 maps directly to an executable, zero-mock real-world verification scenario in [`docs/testing/real-world-testing-strategy.md`](../testing/real-world-testing-strategy.md) (`ING-01`–`ING-03`, `STG1-01`–`STG1-02`, `SEC-01`, `STG2-01`, `SEC-02`, `STG3-01`, `DIAG-01`, `TIERS-3-4`).

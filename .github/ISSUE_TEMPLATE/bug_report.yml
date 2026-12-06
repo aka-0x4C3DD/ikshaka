@@ -1,0 +1,81 @@
+name: "Bug Report"
+description: "Report a bug or submit pre-filled offline diagnostic metadata (never paste live secrets, tokens, or unscrubbed logs)."
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Planning-Only Notice (`M1–M5`):** Ikshaka currently contains planning, architecture, threat-model, contributor, and CI/OBS scaffolding only (zero application runtime code until Phase 0).
+        >
+        > **Strict Security & Redaction Policy (R3):**
+        > - Ikshaka **never** calls `api.github.com` and **never** stores or embeds GitHub tokens. Diagnostic bundles are exported locally only.
+        > - **NEVER** paste live API keys (`KEV_API_KEY`, `SEMIF_API_KEY`, `TYPESAFE_API_KEY`, `ghp_`, `sk-`, `AKIA`), private keys, internal RFC1918/ULA IPs or internal hostnames, PCAPs, `ArtifactVault` blobs, or unscrubbed `verbose_logs.jsonl` lines into a public issue.
+        > - **Security vulnerabilities:** Do **not** file a public bug report — disclose privately at https://github.com/aka-0x4C3DD/ikshaka/security/advisories/new.
+
+  - type: input
+    id: app_version
+    attributes:
+      label: "Application Version"
+      description: "Ikshaka version or planning commit/ref (pre-filled automatically by the R3 DiagnosticPreview URL builder)."
+      placeholder: "0.1.0 (or planning-only)"
+    validations:
+      required: true
+
+  - type: input
+    id: os_arch
+    attributes:
+      label: "OS / Architecture"
+      description: "Target triple or OS/CPU architecture."
+      placeholder: "x86_64-unknown-linux-gnu | aarch64-apple-darwin | x86_64-pc-windows-msvc"
+    validations:
+      required: true
+
+  - type: input
+    id: deployment_profile
+    attributes:
+      label: "Deployment Profile"
+      description: "Active deployment topology (`OnPremAirGapped` or `HybridEdgeCloud`)."
+      placeholder: "OnPremAirGapped | HybridEdgeCloud"
+    validations:
+      required: true
+
+  - type: input
+    id: stage1_backend
+    attributes:
+      label: "Stage 1 Backend"
+      description: "Configured System 1 triage backend (`Kev`, `SemIf-OpenJev`, `Jev`, or `None`)."
+      placeholder: "Kev | SemIf-OpenJev | Jev | None"
+    validations:
+      required: false
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: "Issue Summary & Reproduction Steps"
+      description: "Concise summary of expected vs. actual behavior and minimal steps to reproduce (keep short when pre-filling so total URL stays <= 2,000 bytes)."
+      placeholder: "Describe what happened, expected behavior, and minimal steps to reproduce..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: bundle_manifest
+    attributes:
+      label: "Diagnostic Bundle Manifest (Sanitized Metadata Only)"
+      description: "Optional sanitized `manifest.json` summary (`total_bytes`, `truncated`, `redaction_counts`, `sha256_entries` — zero raw logs or telemetry). If attaching an exported `ikshaka-diag-*.tar.gz` or `.zip` (`<= 2 MiB` / `<= 512 KiB`), inspect it first in `DiagnosticPreview`."
+      placeholder: "{\"verbose_logs_included\": false, \"truncated\": false, \"total_bytes\": 0}"
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: redaction_confirm
+    attributes:
+      label: "Security & Redaction Confirmation"
+      description: "Confirm all three safety checks before submitting."
+      options:
+        - label: "I removed all API keys, tokens, credentials, internal hostnames/IPs, and raw telemetry/`ArtifactVault` payloads."
+          required: true
+        - label: "If manually attaching an exported diagnostic archive, I inspected every file (and opt-in scrubbed `verbose_logs.jsonl`) in `DiagnosticPreview`."
+          required: true
+        - label: "This report does not disclose an exploitable security vulnerability (security issues must use GitHub Security Advisories)."
+          required: true

@@ -72,7 +72,7 @@
   <rect x="562" y="188" width="100" height="22" rx="11" fill="#0D1117" stroke="#D29922" stroke-width="1" />
   <text x="612" y="203" text-anchor="middle" class="mono" font-size="11" fill="#D29922">▲ STAGE 1</text>
   <text x="562" y="230" class="sans" font-size="13.5" font-weight="700" fill="#E6EDF3">Fast Triage</text>
-  <text x="562" y="250" class="sans" font-size="11" fill="#8B949E">petgraph + Kev / Jev System 1</text>
+  <text x="562" y="250" class="sans" font-size="11" fill="#8B949E">petgraph + Kev / SemIf / Jev</text>
 
   <!-- Connector 2 -> 3 -->
   <line x1="768" y1="220" x2="778" y2="220" stroke="#58A6FF" stroke-width="2" />
