@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 360" width="1280" height="360" role="img" aria-label="Ikshaka: 3-Stage Security Monitoring, Analysis &amp; Human-Governed Response">
+  <defs>
+    <style>
+      .sans { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Canvas (#0D1117 bg_canvas) -->
+  <rect width="1280" height="360" fill="#0D1117" />
+
+  <!-- Outer Surface Card (#161B22 bg_surface, 1px #30363D border_hairline, 12px radius) -->
+  <rect x="16" y="16" width="1248" height="328" rx="12" fill="#161B22" stroke="#30363D" stroke-width="1" />
+
+  <!-- Left Emblem Panel -->
+  <rect x="40" y="40" width="244" height="280" rx="12" fill="#0D1117" stroke="#30363D" stroke-width="1" />
+
+  <!-- Accent Wash Frame (#13233A accent_wash, #2F81F7 accent_primary, 12px radius) -->
+  <rect x="66" y="60" width="192" height="180" rx="12" fill="#13233A" stroke="#2F81F7" stroke-width="1.5" />
+
+  <!-- EntityGraph Edges -->
+  <line x1="162" y1="150" x2="108" y2="104" stroke="#58A6FF" stroke-width="1.5" stroke-opacity="0.7" />
+  <line x1="162" y1="150" x2="216" y2="104" stroke="#58A6FF" stroke-width="1.5" stroke-opacity="0.7" />
+  <line x1="162" y1="150" x2="216" y2="196" stroke="#58A6FF" stroke-width="1.5" stroke-opacity="0.7" />
+  <line x1="162" y1="150" x2="108" y2="196" stroke="#58A6FF" stroke-width="1.5" stroke-opacity="0.7" />
+  <line x1="108" y1="104" x2="216" y2="104" stroke="#30363D" stroke-width="1.2" />
+  <line x1="108" y1="196" x2="216" y2="196" stroke="#30363D" stroke-width="1.2" />
+
+  <!-- Ikshaka Observing Eye Iris -->
+  <path d="M 88 150 Q 162 92 236 150 Q 162 208 88 150 Z" fill="#0D1117" stroke="#58A6FF" stroke-width="2" />
+  <circle cx="162" cy="150" r="32" fill="#13233A" stroke="#2F81F7" stroke-width="2" />
+  <circle cx="162" cy="150" r="12" fill="#1F6FEB" stroke="#58A6FF" stroke-width="1.5" />
+
+  <!-- EntityGraph State Nodes (Color + Position) -->
+  <circle cx="108" cy="104" r="7" fill="#2EA043" stroke="#0D1117" stroke-width="2" />
+  <circle cx="216" cy="104" r="7" fill="#D29922" stroke="#0D1117" stroke-width="2" />
+  <circle cx="216" cy="196" r="7" fill="#DB6D28" stroke="#0D1117" stroke-width="2" />
+  <circle cx="108" cy="196" r="7" fill="#F85149" stroke="#0D1117" stroke-width="2" />
+
+  <!-- Left Emblem Read-Only Pill (9999px pill geometry) -->
+  <rect x="66" y="256" width="192" height="32" rx="16" fill="#13233A" stroke="#2F81F7" stroke-width="1" />
+  <text x="162" y="276" text-anchor="middle" class="mono" font-size="11.5" fill="#58A6FF">Rust Core · Native UI</text>
+
+  <!-- Top Read-Only Status Pills -->
+  <rect x="312" y="40" width="236" height="26" rx="13" fill="#1F242C" stroke="#30363D" stroke-width="1" />
+  <text x="430" y="57" text-anchor="middle" class="mono" font-size="11" fill="#8B949E">○ PLANNING &amp; ARCHITECTURE</text>
+
+  <rect x="560" y="40" width="236" height="26" rx="13" fill="#13233A" stroke="#2F81F7" stroke-width="1" />
+  <text x="678" y="57" text-anchor="middle" class="mono" font-size="11" fill="#58A6FF">✓ ZERO ELECTRON / WEBVIEW</text>
+
+  <rect x="808" y="40" width="188" height="26" rx="13" fill="#1F242C" stroke="#30363D" stroke-width="1" />
+  <text x="902" y="57" text-anchor="middle" class="mono" font-size="11" fill="#E6EDF3">ON-PREM &amp; HYBRID</text>
+
+  <!-- Product Wordmark & Tagline -->
+  <text x="312" y="118" class="sans" font-size="44" font-weight="700" letter-spacing="2" fill="#E6EDF3">IKSHAKA</text>
+  <text x="312" y="150" class="sans" font-size="17" font-weight="400" fill="#8B949E">3-Stage Security Monitoring, Analysis &amp; Human-Governed Response</text>
+
+  <!-- 4-Stage Pipeline Cards (12px container corners, 9999px read-only status pills) -->
+  <!-- Stage 0: Ingestion -->
+  <rect x="312" y="176" width="218" height="88" rx="12" fill="#1F242C" stroke="#30363D" stroke-width="1" />
+  <rect x="326" y="188" width="114" height="22" rx="11" fill="#0D1117" stroke="#2EA043" stroke-width="1" />
+  <text x="383" y="203" text-anchor="middle" class="mono" font-size="11" fill="#2EA043">✓ INGESTION</text>
+  <text x="326" y="230" class="sans" font-size="13.5" font-weight="700" fill="#E6EDF3">Telemetry Plane</text>
+  <text x="326" y="250" class="sans" font-size="11" fill="#8B949E">Velociraptor · Suricata · Zeek · OTLP</text>
+
+  <!-- Connector 1 -> 2 -->
+  <line x1="532" y1="220" x2="542" y2="220" stroke="#58A6FF" stroke-width="2" />
+  <polygon points="541,216 547,220 541,224" fill="#58A6FF" />
+
+  <!-- Stage 1: Fast Triage -->
+  <rect x="548" y="176" width="218" height="88" rx="12" fill="#1F242C" stroke="#30363D" stroke-width="1" />
+  <rect x="562" y="188" width="100" height="22" rx="11" fill="#0D1117" stroke="#D29922" stroke-width="1" />
+  <text x="612" y="203" text-anchor="middle" class="mono" font-size="11" fill="#D29922">▲ STAGE 1</text>
+  <text x="562" y="230" class="sans" font-size="13.5" font-weight="700" fill="#E6EDF3">Fast Triage</text>
+  <text x="562" y="250" class="sans" font-size="11" fill="#8B949E">petgraph + Kev / Jev System 1</text>
+
+  <!-- Connector 2 -> 3 -->
+  <line x1="768" y1="220" x2="778" y2="220" stroke="#58A6FF" stroke-width="2" />
+  <polygon points="777,216 783,220 777,224" fill="#58A6FF" />
+
+  <!-- Stage 2: Deep Investigation -->
+  <rect x="784" y="176" width="218" height="88" rx="12" fill="#1F242C" stroke="#30363D" stroke-width="1" />
+  <rect x="798" y="188" width="100" height="22" rx="11" fill="#0D1117" stroke="#DB6D28" stroke-width="1" />
+  <text x="848" y="203" text-anchor="middle" class="mono" font-size="11" fill="#DB6D28">◆ STAGE 2</text>
+  <text x="798" y="230" class="sans" font-size="13.5" font-weight="700" fill="#E6EDF3">Deep Investigation</text>
+  <text x="798" y="250" class="sans" font-size="11" fill="#8B949E">Hermes ACP + RSS Chatboard</text>
+
+  <!-- Connector 3 -> 4 -->
+  <line x1="1004" y1="220" x2="1014" y2="220" stroke="#58A6FF" stroke-width="2" />
+  <polygon points="1013,216 1019,220 1013,224" fill="#58A6FF" />
+
+  <!-- Stage 3: Human Oversight -->
+  <rect x="1020" y="176" width="218" height="88" rx="12" fill="#1F242C" stroke="#30363D" stroke-width="1" />
+  <rect x="1034" y="188" width="100" height="22" rx="11" fill="#0D1117" stroke="#F85149" stroke-width="1" />
+  <text x="1084" y="203" text-anchor="middle" class="mono" font-size="11" fill="#F85149">■ STAGE 3</text>
+  <text x="1034" y="230" class="sans" font-size="13.5" font-weight="700" fill="#E6EDF3">Human Oversight</text>
+  <text x="1034" y="250" class="sans" font-size="11" fill="#8B949E">iced · ratatui · OpenUI · KillSwitch</text>
+
+  <!-- Bottom Metadata Bar (8px inner strip) -->
+  <rect x="312" y="282" width="926" height="38" rx="8" fill="#0D1117" stroke="#30363D" stroke-width="1" />
+  <text x="775" y="305" text-anchor="middle" class="mono" font-size="12" fill="#8B949E">14 Planned Rust Crates  |  Mandatory Human Approval Gates  |  Ctrl+Shift+K Kill-Switch  |  Tiers 1–4 Real-World CI</text>
+</svg>

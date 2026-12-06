@@ -23,7 +23,7 @@ Ikshaka tests **real protocols, real binaries, real databases, and real OS sandb
 4. **Optional Storage Feature Gate (M1 Advisory #4):**
    - `lancedb 0.42.1` (`MSRV 1.95.0`) remains gated behind an optional Cargo feature on `ikshaka-storage`, verified explicitly via `cargo test -p ikshaka-storage --features lancedb`.
 5. **Dynamic Loopback Port Discipline:**
-   - All integration test suites bind ephemeral loopback sockets (`127.0.0.1:0`) and inject resolved ports into test configs rather than hardcoding `:8009` (Kev default config) or `:8080` (`design/README.md` §4 illustrative UI copy), preventing port collisions under parallel `nextest` execution.
+   - All integration test suites bind ephemeral loopback sockets (`127.0.0.1:0`) and inject resolved ports into test configs rather than hardcoding `:8009` (Kev default config), preventing port collisions under parallel `nextest` execution.
 
 ---
 

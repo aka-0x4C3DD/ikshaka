@@ -109,7 +109,7 @@ Every Ikshaka screen implements all 14 lifecycle and domain states without blank
 | 4 | `loading` | Layout-steady skeleton rows/cards; never blocks unrelated panels or Kill-Switch | *"Loading historical graph window (last 15m)..."* + inline spinner |
 | 5 | `partial` | Renders available panes immediately; marks degraded sensor inline | *"Showing live OTLP & Suricata events; Velociraptor connector reconnecting..."* -> `[Retry Sensor]` |
 | 6 | `streaming` | Smooth incremental OpenUI Lang & Chatboard append; auto-scroll pauses when user scrolls up | `[Jump to Latest]` pill when scrolled back |
-| 7 | `error` | Plain-language cause + actionable retry; raw diagnostic ID collapsed under details | *"Stage 1 could not reach Kev sidecar on 127.0.0.1:8080."* -> `[Retry]` / `[View Diagnostics]` |
+| 7 | `error` | Plain-language cause + actionable retry; raw diagnostic ID collapsed under details | *"Stage 1 could not reach Kev sidecar on 127.0.0.1:8009."* -> `[Retry]` / `[View Diagnostics]` |
 | 8 | `offline` | Preserves last cached SQLite/graph state visibly; auto-reconnects QUIC/feeds safely | *"Daemon link offline — showing cached snapshot from 14:22 UTC. Reconnecting..."* -> `[Reconnect Now]` |
 | 9 | `validation` | Validates on blur/submit; message sits directly below offending input without shifting neighbors | *"Timeout must be between 5 and 300 seconds."* |
 | 10 | `permission` / `approval-pending` | High-attention non-destructive gate showing exact tool/MCP/skill/containment diff, SHA-256, and blast radius | *"Hermes requests MCP tool 'shodan-lookup' (sha256:9f8a...)."* -> `[Deny & Log]` (secondary) / `[Approve Once]` (primary) |

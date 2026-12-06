@@ -1,0 +1,544 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      run_hil:
+        description: 'Run Tier 4 Hardware-in-the-Loop self-hosted checks (requires physical hardware)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workflow-and-yaml-lint:
+    name: Workflow & YAML Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install yamllint
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends yamllint
+
+      - name: Run yamllint on workflows
+        run: |
+          yamllint -d "{extends: relaxed, rules: {line-length: disable}}" .github/workflows/
+
+      - name: Download, verify, and run actionlint v1.7.12
+        shell: bash
+        run: |
+          set -euo pipefail
+          AL_VER="1.7.12"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          curl -fsSL -o "${TMP_DIR}/actionlint_${AL_VER}_linux_amd64.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${AL_VER}/actionlint_${AL_VER}_linux_amd64.tar.gz"
+          curl -fsSL -o "${TMP_DIR}/actionlint_${AL_VER}_checksums.txt" \
+            "https://github.com/rhysd/actionlint/releases/download/v${AL_VER}/actionlint_${AL_VER}_checksums.txt"
+          (
+            cd "${TMP_DIR}"
+            sha256sum -c --ignore-missing "actionlint_${AL_VER}_checksums.txt"
+            tar -xzf "actionlint_${AL_VER}_linux_amd64.tar.gz"
+          )
+          "${TMP_DIR}/actionlint" -color
+
+  planning-docs-and-assets:
+    name: Docs, Banners & Mermaid Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.13'
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Enforce planning-only guard & verify docs/links
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f Cargo.toml ]; then
+            if [ -d crates ] || [ -d src ]; then
+              echo "ERROR: crates/ or src/ present without Cargo.toml in planning-only phase" >&2
+              exit 1
+            fi
+            if find . -maxdepth 5 -name '*.rs' -not -path './.git/*' | grep -q .; then
+              echo "ERROR: .rs files found in planning-only phase" >&2
+              exit 1
+            fi
+          fi
+          python - <<'PY'
+          import os, re, pathlib
+
+          required = [
+              "GEMINI.md",
+              "README.md",
+              "design/README.md",
+              "docs/IMPLEMENTATION_PLAN.md",
+              "docs/plan.md",
+              "docs/journal.md",
+              "docs/feasibility/grill-me-analysis.md",
+              "docs/architecture/system-architecture.md",
+              "docs/security/threat-model.md",
+              "docs/testing/real-world-testing-strategy.md",
+              "docs/assets/ikshaka-banner.svg",
+              "docs/assets/ikshaka-banner.png",
+              "packaging/obs/README.md",
+          ]
+          missing = [p for p in required if not pathlib.Path(p).is_file()]
+          if missing:
+              raise SystemExit(f"Missing required files: {missing}")
+
+          link_re = re.compile(r'!?\[[^\]]*\]\(([^)]+)\)')
+          md_files = list(pathlib.Path(".").glob("*.md"))
+          md_files += list(pathlib.Path("design").rglob("*.md"))
+          md_files += list(pathlib.Path("docs").rglob("*.md"))
+          md_files += list(pathlib.Path("packaging").rglob("*.md"))
+
+          broken = []
+          for md in md_files:
+              text = md.read_text(encoding="utf-8")
+              # Strip fenced code blocks before scanning links
+              stripped = re.sub(r'```.*?```', '', text, flags=re.DOTALL)
+              for match in link_re.finditer(stripped):
+                  target = match.group(1).strip().split()[0]
+                  if target.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+                  target_path = target.split("#")[0]
+                  if not target_path:
+                      continue
+                  resolved = (md.parent / target_path).resolve()
+                  if not resolved.exists():
+                      broken.append(f"{md}: {target}")
+          if broken:
+              raise SystemExit(f"Broken relative markdown links: {broken}")
+          print(f"Verified {len(required)} required artifacts and {len(md_files)} markdown files.")
+          PY
+
+      - name: Validate SVG XML & PNG banner parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxml2-utils librsvg2-bin
+          xmllint --noout docs/assets/ikshaka-banner.svg
+          TMP_PNG="$(mktemp --suffix=.png)"
+          trap 'rm -f "$TMP_PNG"' EXIT
+          rsvg-convert -w 1280 -h 360 docs/assets/ikshaka-banner.svg -o "$TMP_PNG"
+          python - <<'PY'
+          import struct, pathlib
+          data = pathlib.Path("docs/assets/ikshaka-banner.png").read_bytes()
+          if data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+              raise SystemExit("Invalid PNG header on docs/assets/ikshaka-banner.png")
+          w, h = struct.unpack(">II", data[16:24])
+          if (w, h) != (1280, 360):
+              raise SystemExit(f"Expected 1280x360 PNG, got {w}x{h}")
+          print(f"Banner PNG verified: {w}x{h} ({len(data)} bytes)")
+          PY
+
+      - name: Render & validate Mermaid diagrams with mmdc 12.2.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHROME_BIN=""
+          for candidate in /usr/bin/google-chrome /usr/bin/chromium /usr/bin/chromium-browser; do
+            if [ -x "$candidate" ]; then
+              CHROME_BIN="$candidate"
+              break
+            fi
+          done
+          if [ -z "$CHROME_BIN" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends chromium
+            CHROME_BIN="$(command -v chromium || command -v chromium-browser)"
+          fi
+
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          cat > "${WORK_DIR}/puppeteer-config.json" <<'JSON'
+          {"args": ["--no-sandbox", "--disable-setuid-sandbox"]}
+          JSON
+
+          python - "$WORK_DIR" <<'PY'
+          import pathlib, re, sys
+          out_dir = pathlib.Path(sys.argv[1])
+          pattern = re.compile(r'```mermaid\s*\n(.*?)\n```', re.DOTALL)
+          files = [pathlib.Path("README.md")] + sorted(pathlib.Path("docs").rglob("*.md"))
+          readme_count = 0
+          total = 0
+          for f in files:
+              matches = pattern.findall(f.read_text(encoding="utf-8"))
+              if f == pathlib.Path("README.md"):
+                  readme_count = len(matches)
+              for idx, body in enumerate(matches, 1):
+                  total += 1
+                  safe = str(f).replace("/", "_")
+                  (out_dir / f"{total:02d}_{safe}_{idx}.mmd").write_text(body + "\n", encoding="utf-8")
+          if readme_count < 3:
+              raise SystemExit(f"README.md must contain >=3 mermaid blocks, found {readme_count}")
+          print(f"Extracted {total} mermaid diagrams ({readme_count} in README.md)")
+          PY
+
+          npm install --prefix "$WORK_DIR" --no-save @mermaid-js/mermaid-cli@12.2.0 \
+            PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
+          export PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
+          export PUPPETEER_EXECUTABLE_PATH="$CHROME_BIN"
+
+          for mmd in "${WORK_DIR}"/*.mmd; do
+            echo "Rendering ${mmd}..."
+            "${WORK_DIR}/node_modules/.bin/mmdc" \
+              -p "${WORK_DIR}/puppeteer-config.json" \
+              -i "$mmd" \
+              -o "${mmd%.mmd}.svg"
+          done
+          echo "All Mermaid diagrams rendered cleanly."
+
+  obs-packaging-lint:
+    name: OBS Packaging Manifest Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install packaging linters
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxml2-utils dpkg-dev rpm rpmlint zstd
+
+      - name: Validate OBS XML, Debian, RPM spec, and Arch PKGBUILD
+        shell: bash
+        run: |
+          set -euo pipefail
+          required_obs=(
+            "packaging/obs/_service"
+            "packaging/obs/_constraints"
+            "packaging/obs/ikshaka.spec"
+            "packaging/obs/ikshaka.dsc"
+            "packaging/obs/PKGBUILD"
+            "packaging/obs/README.md"
+            "packaging/obs/debian/control"
+            "packaging/obs/debian/rules"
+            "packaging/obs/debian/changelog"
+            "packaging/obs/debian/compat"
+            "packaging/obs/debian/source/format"
+          )
+          for f in "${required_obs[@]}"; do
+            test -f "$f"
+          done
+
+          xmllint --noout packaging/obs/_service packaging/obs/_constraints
+          dpkg-parsechangelog -l packaging/obs/debian/changelog
+          grep -qx "13" packaging/obs/debian/compat
+          grep -qx "3.0 (quilt)" packaging/obs/debian/source/format
+          bash -n packaging/obs/PKGBUILD
+
+          for field in "Format:" "Source:" "Binary:" "Architecture:" "Version:" "Maintainer:" "Build-Depends:"; do
+            grep -q "^${field}" packaging/obs/ikshaka.dsc
+          done
+
+          python3 - <<'PY'
+          import pathlib
+          rules = pathlib.Path("packaging/obs/debian/rules").read_text(encoding="utf-8").splitlines()
+          if not rules or rules[0] != "#!/usr/bin/make -f":
+              raise SystemExit("debian/rules missing #!/usr/bin/make -f shebang")
+          for idx, line in enumerate(rules, 1):
+              if line.startswith(" ") and not line.startswith("\t"):
+                  raise SystemExit(f"debian/rules line {idx} must use TAB indentation: {line!r}")
+          pkgbuild = pathlib.Path("packaging/obs/PKGBUILD").read_text(encoding="utf-8")
+          for sym in ("pkgname=ikshaka", "pkgver=", "source=(", "prepare()", "build()", "package()"):
+              if sym not in pkgbuild:
+                  raise SystemExit(f"PKGBUILD missing {sym}")
+          print("OBS debian/rules, dsc, and PKGBUILD checks passed.")
+          PY
+
+          rpmspec \
+            --define "cargo_build :" \
+            --define "cargo_install :" \
+            --define "dist .fc41" \
+            --parse packaging/obs/ikshaka.spec > /dev/null
+          rpmlint packaging/obs/ikshaka.spec || true
+
+  cross-platform-scaffolding:
+    name: Cross-Platform Scaffolding (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Verify repository layout & banner assets across OS runners
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib, struct
+
+          for p in ("GEMINI.md", "README.md", "docs/plan.md", "docs/journal.md"):
+              if not pathlib.Path(p).is_file():
+                  raise SystemExit(f"Missing {p}")
+
+          png = pathlib.Path("docs/assets/ikshaka-banner.png").read_bytes()
+          if png[:8] != b"\x89PNG\r\n\x1a\n":
+              raise SystemExit("Invalid PNG magic")
+          w, h = struct.unpack(">II", png[16:24])
+          if (w, h) != (1280, 360):
+              raise SystemExit(f"Unexpected PNG size {w}x{h}")
+
+          if not pathlib.Path("Cargo.toml").exists():
+              for forbidden in ("crates", "src"):
+                  if pathlib.Path(forbidden).exists():
+                      raise SystemExit(f"Forbidden directory in planning phase: {forbidden}")
+              rs = list(pathlib.Path(".").rglob("*.rs"))
+              if rs:
+                  raise SystemExit(f"Forbidden .rs files in planning phase: {rs}")
+          print("Cross-platform scaffolding check passed.")
+          PY
+
+  rust-fmt-clippy-audit:
+    name: Rust fmt, clippy & zero-mock audit
+    runs-on: ubuntu-latest
+    if: hashFiles('Cargo.toml') != ''
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Formatting check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy check
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Zero-mock and zero-#[ignore] audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -rn "#\[ignore" crates/; then
+            echo "ERROR: #[ignore] is forbidden by GEMINI.md" >&2
+            exit 1
+          fi
+          if grep -rn "MOCK_BACKEND" crates/; then
+            echo "ERROR: MOCK_BACKEND is forbidden by GEMINI.md" >&2
+            exit 1
+          fi
+          if grep -rnE "struct (Mock|Fake|Stub)[A-Z]" crates/; then
+            echo "ERROR: Mock/Fake/Stub structs are forbidden by GEMINI.md" >&2
+            exit 1
+          fi
+
+  rust-deny:
+    name: Cargo Deny (Licenses & Advisories)
+    runs-on: ubuntu-latest
+    if: hashFiles('Cargo.toml') != ''
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@v2.1.5
+
+  tier-1-standard:
+    name: Tier 1 Standard CI (${{ matrix.os }})
+    needs: [rust-fmt-clippy-audit, rust-deny]
+    if: hashFiles('Cargo.toml') != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: '1.100.1'
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: taiki-e/install-action@v2.90.15
+        with:
+          tool: cargo-nextest
+
+      - name: Provision Linux Tier 1 system tools & libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb dbus-x11 gnome-keyring suricata zeek bubblewrap redis-server \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libssl-dev protobuf-compiler libwayland-dev libxkbcommon-dev cmake
+
+      - name: Provision macOS Tier 1 system tools & libraries
+        if: runner.os == 'macOS'
+        run: |
+          brew install suricata zeek gstreamer redis protobuf cmake
+
+      - name: Provision Windows Tier 1 Suricata MSI & native deps
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $msiUrl = "https://www.openinfosecfoundation.org/download/windows/Suricata-8.0.8-1-64bit.msi"
+          $msiPath = Join-Path $env:RUNNER_TEMP "Suricata-8.0.8-1-64bit.msi"
+          Invoke-WebRequest -Uri $msiUrl -OutFile $msiPath
+          $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$msiPath`"", "/quiet", "/norestart" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Suricata MSI install failed with exit code $($proc.ExitCode)"
+          }
+          "C:\Program Files\Suricata" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          choco install protoc cmake -y
+
+      - name: Run Tier 1 tests (Linux xvfb + dbus-run-session)
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a dbus-run-session -- cargo nextest run --workspace --retries 0
+          cargo test -p ikshaka-storage --features lancedb
+
+      - name: Run Tier 1 tests (macOS / Windows)
+        if: runner.os != 'Linux'
+        run: |
+          cargo nextest run --workspace --retries 0
+          cargo test -p ikshaka-storage --features lancedb
+
+      - name: Upload Tier 1 diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: tier-1-diagnostics-${{ matrix.os }}
+          path: |
+            target/nextest/
+            tests/artifacts/
+          if-no-files-found: ignore
+
+  tier-2-privileged:
+    name: Tier 2 Privileged (FUSE, veth, bubblewrap)
+    needs: [rust-fmt-clippy-audit]
+    if: hashFiles('Cargo.toml') != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: '1.100.1'
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: taiki-e/install-action@v2.90.15
+        with:
+          tool: cargo-nextest
+
+      - name: Provision Tier 2 privileged kernel/sandbox tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            fuse3 bubblewrap suricata zeek v4l2loopback-dkms \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libssl-dev protobuf-compiler cmake
+
+      - name: Run Tier 2 privileged tests
+        run: sudo -E cargo nextest run --workspace --features tier-privileged --retries 0
+
+  tier-3-desktop-session:
+    name: Tier 3 Desktop Session (Wayland, Portals, PipeWire)
+    needs: [rust-fmt-clippy-audit]
+    if: hashFiles('Cargo.toml') != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: '1.100.1'
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: taiki-e/install-action@v2.90.15
+        with:
+          tool: cargo-nextest
+
+      - name: Provision Wayland compositor, portals, and PipeWire
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            sway xdg-desktop-portal xdg-desktop-portal-wlr pipewire wireplumber \
+            dbus-x11 libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libwayland-dev libxkbcommon-dev protobuf-compiler cmake
+
+      - name: Run Tier 3 desktop-session tests under headless Wayland
+        shell: bash
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
+          export WLR_BACKENDS=headless
+          export WLR_LIBINPUT_NO_DEVICES=1
+          dbus-run-session -- bash -c '
+            sway &
+            SWAY_PID=$!
+            trap "kill $SWAY_PID 2>/dev/null || true" EXIT
+            cargo nextest run --workspace --features tier-desktop-session --retries 0
+          '
+
+  tier-4-hil:
+    name: Tier 4 Hardware-in-the-Loop (Fail-Closed)
+    needs: [rust-fmt-clippy-audit]
+    if: >-
+      hashFiles('Cargo.toml') != '' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.run_hil) || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: [self-hosted, hil]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: '1.100.1'
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: taiki-e/install-action@v2.90.15
+        with:
+          tool: cargo-nextest
+
+      - name: Run Tier 4 HIL suite (fails closed if hardware absent)
+        run: cargo nextest run --workspace --features tier-hil --retries 0
+
+  ci-gate:
+    name: Mandatory CI Gate
+    runs-on: ubuntu-latest
+    needs:
+      - workflow-and-yaml-lint
+      - planning-docs-and-assets
+      - obs-packaging-lint
+      - cross-platform-scaffolding
+      - rust-fmt-clippy-audit
+      - rust-deny
+      - tier-1-standard
+      - tier-2-privileged
+      - tier-3-desktop-session
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    steps:
+      - name: Assert unconditional gates succeeded
+        shell: bash
+        run: |
+          set -euo pipefail
+          for res in \
+            "${{ needs.workflow-and-yaml-lint.result }}" \
+            "${{ needs.planning-docs-and-assets.result }}" \
+            "${{ needs.obs-packaging-lint.result }}" \
+            "${{ needs.cross-platform-scaffolding.result }}"; do
+            if [ "$res" != "success" ]; then
+              echo "ERROR: Required unconditional gate did not succeed (result=$res)" >&2
+              exit 1
+            fi
+          done
+          echo "All applicable CI gates passed."

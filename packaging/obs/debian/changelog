@@ -1,0 +1,5 @@
+ikshaka (0.1.0-1) unstable; urgency=medium
+
+  * Initial Open Build Service Debian packaging scaffolding for Ikshaka.
+
+ -- Ikshaka Maintainers <maintainers@ikshaka.invalid>  Sun, 06 Dec 2026 07:05:02 +0000

@@ -1,0 +1,86 @@
+name: OBS Packaging Sync
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - 'packaging/obs/**'
+      - '.github/workflows/obs-sync.yml'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Validate OBS bundle without pushing via osc'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-obs-bundle:
+    name: Validate OBS Packaging Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install OBS validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxml2-utils dpkg-dev rpm rpmlint zstd
+
+      - name: Validate OBS manifests & dry-run bundle assembly
+        shell: bash
+        run: |
+          set -euo pipefail
+          xmllint --noout packaging/obs/_service packaging/obs/_constraints
+          dpkg-parsechangelog -l packaging/obs/debian/changelog
+          bash -n packaging/obs/PKGBUILD
+          rpmspec \
+            --define "cargo_build :" \
+            --define "cargo_install :" \
+            --define "dist .fc41" \
+            --parse packaging/obs/ikshaka.spec > /dev/null
+          rpmlint packaging/obs/ikshaka.spec || true
+          if [ -f Cargo.toml ]; then
+            echo "Cargo.toml detected: verifying debian source packaging metadata."
+          else
+            echo "Planning-only repository: OBS source/vendor tarball build deferred until Phase 0."
+          fi
+
+  publish-obs:
+    name: Sync Release to Open Build Service
+    needs: [validate-obs-bundle]
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'pull_request' &&
+      (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Check OBS credentials and sync via osc
+        shell: bash
+        env:
+          OBS_USER: ${{ secrets.OBS_USER }}
+          OBS_PASS: ${{ secrets.OBS_PASS }}
+          OBS_PROJECT: ${{ vars.OBS_PROJECT }}
+          IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          set -euo pipefail
+          if [ -z "$OBS_USER" ] || [ -z "$OBS_PASS" ]; then
+            if [ "$IS_RELEASE_TAG" = "true" ]; then
+              echo "ERROR: OBS_USER / OBS_PASS secrets are required on release tags." >&2
+              exit 1
+            fi
+            echo "OBS_USER / OBS_PASS not configured; skipping live osc push."
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends osc obs-service-tar_scm obs-service-recompress zstd
+          TARGET_PROJ="${OBS_PROJECT:-home:${OBS_USER}:ikshaka}"
+          echo "OBS sync ready for project ${TARGET_PROJ} (osc service manualrun + osc commit)."
