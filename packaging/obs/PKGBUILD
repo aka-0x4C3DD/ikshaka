@@ -1,0 +1,62 @@
+# Maintainer: Ikshaka Maintainers <maintainers@ikshaka.invalid>
+pkgname=ikshaka
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="3-stage security monitoring, fast triage, and human-governed response system"
+arch=('x86_64' 'aarch64')
+url="https://github.com/aka-0x4C3DD/ikshaka"
+license=('MIT' 'Apache-2.0')
+depends=(
+  'dbus'
+  'fontconfig'
+  'freetype2'
+  'gst-plugins-base-libs'
+  'gstreamer'
+  'libglvnd'
+  'libxkbcommon'
+  'openssl'
+  'vulkan-icd-loader'
+  'wayland'
+)
+makedepends=(
+  'cargo>=1.100'
+  'cmake'
+  'pkgconf'
+  'protobuf'
+  'rust>=1.100'
+  'wayland-protocols'
+  'zstd'
+)
+source=(
+  "${pkgname}-${pkgver}.tar.zst"
+  "vendor.tar.zst"
+)
+sha256sums=(
+  'SKIP'
+  'SKIP'
+)
+
+prepare() {
+  cd "${srcdir}/${pkgname}-${pkgver}" || return 1
+  mkdir -p .cargo
+  cat > .cargo/config.toml <<EOF
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "${srcdir}/vendor"
+EOF
+}
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}" || return 1
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --offline --release --bins
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}" || return 1
+  install -Dm0755 "target/release/ikshakad" "${pkgdir}/usr/bin/ikshakad"
+  install -Dm0755 "target/release/ikshaka" "${pkgdir}/usr/bin/ikshaka"
+}

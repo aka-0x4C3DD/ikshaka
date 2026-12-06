@@ -1,0 +1,155 @@
+name: OBS Packaging Sync
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - 'packaging/obs/**'
+      - '.github/workflows/obs-sync.yml'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Validate OBS bundle without pushing via osc'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-obs-bundle:
+    name: Validate OBS Packaging Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install OBS validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxml2-utils dpkg-dev rpm rpmlint zstd
+
+      - name: Validate OBS manifests & dry-run bundle assembly
+        shell: bash
+        run: |
+          set -euo pipefail
+          xmllint --noout packaging/obs/_service packaging/obs/_constraints
+          dpkg-parsechangelog -l packaging/obs/debian/changelog
+          bash -n packaging/obs/PKGBUILD
+          rpmspec \
+            --define "cargo_build :" \
+            --define "cargo_install :" \
+            --define "dist .fc41" \
+            --parse packaging/obs/ikshaka.spec > /dev/null
+          rpmlint packaging/obs/ikshaka.spec
+          if [ -f Cargo.toml ]; then
+            echo "Cargo.toml detected: verifying debian source packaging metadata."
+          else
+            echo "Planning-only repository: OBS source/vendor tarball build deferred until Phase 0."
+          fi
+
+  publish-obs:
+    name: Sync Release to Open Build Service
+    needs: [validate-obs-bundle]
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'pull_request' &&
+      (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Verify Cargo workspace and OBS secrets (fail closed)
+        shell: bash
+        env:
+          OBS_USER: ${{ secrets.OBS_USER }}
+          OBS_PASS: ${{ secrets.OBS_PASS }}
+        run: |
+          set -euo pipefail
+          if [ ! -f Cargo.toml ]; then
+            echo "ERROR: Cannot publish OBS source tarball without Cargo.toml" >&2
+            exit 1
+          fi
+          if [ -z "$OBS_USER" ] || [ -z "$OBS_PASS" ]; then
+            echo "ERROR: OBS_USER and OBS_PASS secrets are required for publish-obs." >&2
+            exit 1
+          fi
+
+      - name: Build source tarball, vendor crates via osc, and commit to OBS
+        shell: bash
+        env:
+          OBS_USER: ${{ secrets.OBS_USER }}
+          OBS_PASS: ${{ secrets.OBS_PASS }}
+          OBS_PROJECT: ${{ vars.OBS_PROJECT }}
+        run: |
+          set -euo pipefail
+          docker run --rm -i \
+            -e OBS_USER \
+            -e OBS_PASS \
+            -e OBS_PROJECT \
+            -e GITHUB_REF_NAME \
+            -e GITHUB_SHA \
+            -v "${GITHUB_WORKSPACE}:/workspace:ro" \
+            registry.opensuse.org/opensuse/tumbleweed:latest \
+            bash -s <<'OBS_EOF'
+          set -euo pipefail
+          zypper --non-interactive refresh
+          zypper --non-interactive install --no-recommends \
+            osc obs-service-cargo cargo git-core zstd tar
+
+          git config --global --add safe.directory /workspace
+          PKG_VER="$(awk '/^Version:/ {print $2; exit}' /workspace/packaging/obs/ikshaka.spec)"
+          if [ -z "$PKG_VER" ]; then
+            echo "ERROR: Could not parse Version from packaging/obs/ikshaka.spec" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_NAME:-}" == v* ]] && [ "${GITHUB_REF_NAME#v}" != "$PKG_VER" ]; then
+            echo "ERROR: Tag ${GITHUB_REF_NAME} does not match ikshaka.spec Version ${PKG_VER}" >&2
+            exit 1
+          fi
+
+          TARGET_PROJ="${OBS_PROJECT:-home:${OBS_USER}:ikshaka}"
+          OSC_HOME="${HOME}/.config/osc"
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR" "${OSC_HOME}/oscrc"' EXIT
+
+          install -d -m 700 "$OSC_HOME"
+          (
+            umask 077
+            printf '%s\n' \
+              '[general]' \
+              'apiurl = https://api.opensuse.org' \
+              '' \
+              '[https://api.opensuse.org]' \
+              "user = ${OBS_USER}" \
+              "pass = ${OBS_PASS}" \
+              'credentials_mgr_class = osc.credentials.PlaintextConfigFileCredentialsManager' \
+              > "${OSC_HOME}/oscrc"
+          )
+          chmod 600 "${OSC_HOME}/oscrc"
+
+          cd "$WORK_DIR"
+          osc checkout "$TARGET_PROJ" ikshaka
+          cd "${TARGET_PROJ}/ikshaka"
+
+          cp -a /workspace/packaging/obs/_service .
+          cp -a /workspace/packaging/obs/_constraints .
+          cp -a /workspace/packaging/obs/ikshaka.spec .
+          cp -a /workspace/packaging/obs/ikshaka.dsc .
+          cp -a /workspace/packaging/obs/PKGBUILD .
+          rm -rf debian
+          cp -a /workspace/packaging/obs/debian .
+
+          git -C /workspace archive --format=tar --prefix="ikshaka-${PKG_VER}/" HEAD \
+            | zstd -T0 -19 -o "ikshaka-${PKG_VER}.tar.zst"
+
+          osc service manualrun cargo_vendor
+          test -s vendor.tar.zst
+
+          osc addremove
+          osc commit -m "Release ${GITHUB_REF_NAME:-$GITHUB_SHA}"
+          OBS_EOF

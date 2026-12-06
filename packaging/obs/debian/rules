@@ -1,0 +1,28 @@
+#!/usr/bin/make -f
+export DH_VERBOSE = 1
+export CARGO_HOME = $(CURDIR)/debian/cargo_home
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+	mkdir -p "$(CARGO_HOME)" .cargo
+	if [ -f ../vendor.tar.zst ]; then \
+		tar --zstd -xf ../vendor.tar.zst; \
+	elif [ -f vendor.tar.zst ]; then \
+		tar --zstd -xf vendor.tar.zst; \
+	fi
+	if [ ! -f .cargo/config.toml ] && [ -d vendor ]; then \
+		printf '[source.crates-io]\nreplace-with = "vendored-sources"\n\n[source.vendored-sources]\ndirectory = "vendor"\n' > .cargo/config.toml; \
+	fi
+
+override_dh_auto_build:
+	cargo build --frozen --offline --release --bins
+
+override_dh_auto_install:
+	install -Dm0755 target/release/ikshakad debian/ikshaka/usr/bin/ikshakad
+	install -Dm0755 target/release/ikshaka debian/ikshaka/usr/bin/ikshaka
+
+override_dh_auto_clean:
+	rm -rf "$(CARGO_HOME)" target
+	dh_auto_clean

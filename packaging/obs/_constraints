@@ -1,0 +1,11 @@
+<constraints>
+  <hardware>
+    <memory>
+      <size unit="G">8</size>
+    </memory>
+    <disk>
+      <size unit="G">20</size>
+    </disk>
+    <processors>4</processors>
+  </hardware>
+</constraints>
