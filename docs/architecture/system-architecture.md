@@ -1,120 +1,120 @@
 # Ikshaka System Architecture
 
-**Status:** Planning Baseline (`2026-12-06`, Zero Application Code)  
-**Architectural Style:** Hexagonal (Ports & Adapters) Rust Core with Process/Wire-Isolated Telemetry & AI Sidecars  
-**Frontend Constraint:** Strictly Native Rust GUI (`iced 0.14.0`) + TUI (`ratatui 0.30.2`) rendering OpenUI Lang (`openui-lang 0.1.1`) — zero Electron, zero webview, zero HTML/CSS runtime.
+**Status:** Verified Planning Baseline (`M6`, `2026-12-06`, Zero Application Code)
+**Architectural Style:** Hexagonal (Ports & Adapters) 2-Binary Pure-Rust Core with 100% BYO Telemetry, System-1 Inference & Agent Runtimes
+**Operator Surface:** Headless `ikshakad` daemon + `ikshaka` CLI & `ratatui 0.30.2` / `crossterm 0.29.0` TUI with modular OpenUI rendering (`OpenUI definitions → Parser → IR → Component Registry → Ratatui Renderer`) — **zero Iced, zero GTK, zero Electron, zero webview, zero HTML/CSS, zero desktop graphics dependencies**.
 
 ---
 
 ## 1. Architectural Principles & Hexagonal Boundaries
 
-Ikshaka separates domain truth from volatile external protocols, licenses, and model runtimes:
+Ikshaka separates domain truth, security governance, and auditing from volatile external sensors, AI runtimes, licenses, and model weights:
 
-1. **Pure Domain Core (`ikshaka-core`):** Contains canonical schemas (`EventEnvelope`, `EntityGraph`, `TriageVerdict`, `ApprovalTicket`, `ChatboardPost`), port interface specifications, and state machines with zero network, filesystem, UI, or Python sidecar dependencies.
-2. **Process & Wire License Isolation:**
-   - **Velociraptor (`AGPL-3.0`)** communicates exclusively across a network protobuf boundary (`api/proto/api.proto` over `tonic 0.14.9` mTLS `:8001`). Zero Go/AGPL source or library linkage enters Rust.
-   - **Suricata (`GPL-2.0`)** runs strictly as an external OS process/appliance emitting EVE JSON (`unix_stream`, file, or `redis 1.8.3`). Zero `libsuricata` linkage.
-   - **Zeek (`BSD-3-Clause`)** runs as an external sensor process emitting JSON logs, ZeroMQ, or `Cluster::listen_websocket()` (`tokio-tungstenite 0.30.0`), optional on Windows.
-   - **Kev (`Apache-2.0`, `Python >=3.12,<3.14`)**, **SemIf-OpenJev (`MIT` code + `Apache-2.0` frozen stock weights, `Python 3.10–3.13`, `torch==2.10.0`, `transformers==5.17.0` behind Ikshaka's HTTP/UDS adapter on `127.0.0.1:8010` or `0600` UDS with `SEMIF_API_KEY` wrapping `semif_phase1`)**, and **Hermes Agent (`MIT`, `Python 3.14`)** run in strictly isolated `uv` virtualenvs/sandboxes (`.venv-kev`, `.venv-semif`, `.venv-hermes`) over HTTP/UDS (`/v1/systemone`) and stdio ACP JSON-RPC (`agent-client-protocol 5.6.1`) respectively.
-3. **Failure-Sensitive Durability:** Containment decisions, human approvals, and Stage 1→2 escalations use a persisted `redb 5.0.1` outbox and `rusqlite 0.43.0` (WAL) ledger with idempotency keys and rollback/compensation metadata.
-4. **Fail-Closed Autonomy:** No dynamic skill, MCP server, package, or high-blast-radius containment executes without either explicit policy authorization or a signed Stage 3 `ApprovalTicket`.
+1. **Pure Domain Core (`ikshaka-core`):** Contains canonical schemas (`EventEnvelope`, `EntityGraph`, `TriageVerdict`, `ApprovalTicket`, `SecurityProfile`, `ExtensionManifest`, `ChatboardPost`, `DiagnosticBundleRequest`, `DiagnosticManifest`, `DiagnosticSummary`), **14** port contracts, and state machines with zero network, filesystem, UI, or Python dependencies.
+2. **2-Binary Headless + Terminal Split:**
+   - **`ikshakad` (`ikshaka-daemon`):** Headless Rust backend for security operations, ingestion, orchestration, storage, `/v1/system` APIs, IPC/QUIC, and policy enforcement. Zero GUI, desktop graphics, Wayland, X11, GTK, Iced, Vulkan, or rendering dependencies.
+   - **`ikshaka` (`ikshaka-cli`):** Unified CLI + SSH-compatible `ratatui 0.30.2` / `crossterm 0.29.0` TUI binary. Conventional CLI commands (`status`, `diag export`, `kill`, `profile`, `approve`) operate independently of OpenUI, while interactive TUI embeds the native OpenUI pipeline (`OpenUI definitions → Parser (openui-lang 0.1.1) → Intermediate Representation (IR) → Component Registry → Ratatui Renderer → Native TUI`).
+3. **100% BYO AI & Wire-Isolated Sensors (Zero Bundled Python Envs or Model Weights):**
+   - **Telemetry Sensors:** `Velociraptor` (`AGPL-3.0`) communicates exclusively over mTLS gRPC `:8001` (`api.proto`); `Suricata` (`GPL-2.0`) runs externally via EVE `unix_stream`/file/`redis 1.8.3`; `Zeek` (`BSD-3-Clause`) runs externally via JSON/WS/ZeroMQ; `OTLP` (`:4317`/`:4318`) runs in Rust; plus declarative TOML JSONL/TLS-Syslog/Webhook/OCSF-ECS & `0600` UDS/mTLS collector ingestion.
+   - **Stage 1 (Strictly System-1 Models Only):** `ikshaka-triage` uses a single pure-Rust `POST /v1/systemone` (+ `GET /v1/models`) client (`systemone` / `reqwest`). Operators deploy whichever System-1 endpoint fits on-prem or cloud: TypeSafe **Jev AI**, self-hosted/Hugging Face/custom **Kev** (`kev.serve`), or an external `/v1/systemone`-wrapped **SemIf-OpenJev** / custom System-1 server. Zero chat/autoregressive LLMs in Stage 1; zero bundled Python venvs or weights.
+   - **Stage 2 (Plug-and-Play BYO Hermes Agent Across 3 Transports):** `Hermes Agent` (or future pluggable ACP/MCP agent runtimes) owns its agent runtime and capabilities; Ikshaka owns the security boundary, authorization, governance, and `ikshaka-mcp` integrations across **Local (OS-sandboxed)**, **Container (hardened Docker/Podman)**, and **Remote (authenticated SSH / mTLS ACP)** without modifying or forking Hermes.
+4. **Failure-Sensitive Durability & Fail-Closed Autonomy:** Containment decisions, risk-based approvals (`Strict` / `Balanced` / `Flexible`), dynamic extension installs, and Stage 1→2 escalations use a persisted `redb 5.0.1` outbox and hash-chained `rusqlite 0.43.0` (WAL) audit ledger with rollback/compensation metadata.
 
 ```mermaid
 flowchart LR
-    subgraph External["External Sensors & Sidecars (Isolated Processes)"]
+    subgraph External["External Sensors & 100% BYO AI Runtimes"]
         VEL["Velociraptor v0.77.4\n(AGPL-3.0, mTLS gRPC :8001)"]
-        SUR["Suricata 8.0.8\n(GPL-2.0, EVE unix_stream/Redis)"]
-        ZEEK["Zeek 8.x/9.0\n(JSON / WS / ZeroMQ)"]
-        OTEL["OTLP Producers\n(gRPC :4317 / HTTP :4318)"]
-        KEV["Stage 1 Local Kev\n(127.0.0.1:8009 /v1/systemone)"]
-        SEMIF["Stage 1 Local SemIf-OpenJev\n(127.0.0.1:8010 or 0600 UDS)"]
-        JEV["Stage 1 Cloud Jev\n(api.typesafe.ai/v1/systemone)"]
-        HERMES["Stage 2 Agent\nHermes v0.23.6 (hermes acp)\nIsolated Python 3.14 Sandbox"]
-        RSS["Threat-Intel RSS/Atom\nCISA KEV / NVD / MISP"]
+        SUR["Suricata 8.0.8\n(GPL-2.0, EVE unix_stream / Redis)"]
+        ZEEK["Zeek 8.x / 9.0\n(JSON / WS / ZeroMQ)"]
+        OTEL["OTLP & Declarative Collectors\n(:4317 / :4318 / JSONL / Syslog / UDS)"]
+        SYS1["BYO Stage 1 System-1 Endpoint\n(POST /v1/systemone: Kev / SemIf-OpenJev / Jev AI)"]
+        HERMES["BYO Stage 2 Hermes Agent (v0.23.6+)\nLocal Sandbox / Hardened Container / Remote SSH+mTLS"]
+        RSS["Threat-Intel RSS / Atom\n(CISA KEV / NVD / MISP)"]
     end
 
-    subgraph Core["Ikshaka Rust Hexagonal Core & Adapters (ikshakad)"]
-        ING["ikshaka-ingest\nNormalization & PII Scrub"]
-        BUS["ikshaka-bus\nBounded Channels + redb Outbox"]
+    subgraph Daemon["ikshakad — Headless Rust Core & Governance (Zero GUI/TUI Deps)"]
+        ING["ikshaka-ingest\nEventEnvelope v1 & PII Scrub"]
+        BUS["ikshaka-bus\nP0/P1/P2 Channels + redb Outbox"]
         GRAPH["ikshaka-graph\npetgraph Sliding EntityGraph"]
-        TRIAGE["ikshaka-triage\nDeterministic Filter + System 1 Client"]
+        TRIAGE["ikshaka-triage\nPre-Filter + /v1/systemone Client"]
         CHAT["ikshaka-chatboard\nfeed-rs + Stage 1-2 Dialogue"]
-        INV["ikshaka-investigate\nACP Host + rmcp + Browser Proxy"]
-        POL["ikshaka-policy\nApprovalGate + KillSwitch + Autonomy"]
-        STOR["ikshaka-storage\nSQLite + redb + DuckDB + LanceDB + Blobs"]
+        INV["ikshaka-investigate\n3-Transport ACP Host + ikshaka-mcp"]
+        SBX["ikshaka-sandbox\nbubblewrap / Seatbelt / AppContainer / OCI"]
+        EXT["ikshaka-extensions\nQuarantine, Pin, Audit & Rollback"]
+        POL["ikshaka-policy\nStrict/Balanced/Flexible + ApprovalGate + KillSwitch"]
+        STOR["ikshaka-storage\nSQLite WAL/FTS5 + redb + zstd Vault + Keyring"]
     end
 
-    subgraph Stage3["Stage 3 Native Rust Oversight (ikshaka)"]
-        UICORE["ikshaka-ui-core\nopenui-lang + LibrarySpec + Media"]
-        GUI["ikshaka-gui\niced 0.14.0 + ashpd/reis + quinn"]
-        TUI["ikshaka-tui\nratatui 0.30.2 + ratatui-image"]
+    subgraph Operator["ikshaka — Single CLI + Ratatui/OpenUI Binary"]
+        CLI["ikshaka-cli (CLI & Automation)\nIndependent of OpenUI"]
+        OPENUI["ikshaka-openui\nOpenUI -> Parser -> IR -> Registry"]
+        TUI["ikshaka-tui\nratatui 0.30.2 + crossterm + quinn mTLS"]
     end
 
-    VEL & SUR & ZEEK & OTEL --> ING
-    ING --> BUS
-    BUS --> GRAPH --> TRIAGE
-    TRIAGE <--> KEV
-    TRIAGE <--> SEMIF
-    TRIAGE <--> JEV
-    TRIAGE -->|Escalate| BUS
-    BUS --> INV
+    VEL & SUR & ZEEK & OTEL --> ING --> BUS --> GRAPH --> TRIAGE
+    TRIAGE <-->|"POST /v1/systemone"| SYS1
+    TRIAGE -->|"Durable Escalation"| BUS --> INV
     RSS --> CHAT
     TRIAGE <--> CHAT
     INV <--> CHAT
-    INV <--> HERMES
-    INV <--> POL
-    TRIAGE --> POL
-    BUS & CHAT & POL & INV --> STOR
-    BUS & CHAT & POL & INV --> UICORE
-    UICORE --> GUI & TUI
-    GUI & TUI -->|Approval / Multimodal / Kill-Switch| POL
+    INV <-->|"Local / Container / Remote ACP + ikshaka-mcp"| HERMES
+    SBX -.->|"OS / Container Perimeter"| HERMES
+    INV <--> EXT
+    TRIAGE & INV & EXT --> POL
+    BUS & CHAT & POL & INV & EXT --> STOR
+    POL & BUS & CHAT & INV -->|"/v1/system + QUIC mTLS / 0600 UDS"| CLI
+    CLI --> OPENUI --> TUI
+    TUI & CLI -->|"Risk-Based Approval / Multimodal / KillSwitch"| POL
 ```
 
 ---
 
-## 2. Planned Cargo Workspace & Acyclic Crate DAG
+## 2. Planned Cargo Workspace & Acyclic Crate DAG (`15` Crates)
 
-The planned workspace comprises **12 library crates** and **2 binary targets** (**14** workspace crates total: `ikshakad` daemon + `ikshaka` CLI/TUI/GUI client). Dependencies form a strict directed acyclic graph (DAG):
+The planned Rust workspace comprises **13 library crates** and **2 binary targets** (**15** workspace crates total: `ikshakad` headless daemon + `ikshaka` CLI/TUI client). Dependencies form a strict directed acyclic graph (DAG):
 
 | Crate / Binary | Role & Responsibility | Allowed Internal Dependencies | Primary External Crates (`2026-12-06` Pins) |
 |---|---|---|---|
-| `ikshaka-core` | Pure domain schemas (`EventEnvelope`, `EntityRef`, `ApprovalTicket`, `ChatboardPost`, `DiagnosticBundleRequest`, `DiagnosticManifest`, `DiagnosticSummary`), **12** port contracts (including `DiagnosticExporter`), error taxonomy | *(none)* | `serde 1.0.229`, `serde_json 1.0.154`, `uuid 1.29.3`, `chrono 0.4.45`, `thiserror 2.0.21` |
+| `ikshaka-core` | Pure domain schemas (`EventEnvelope`, `EntityRef`, `ApprovalTicket`, `SecurityProfile`, `ExtensionManifest`, `ChatboardPost`, `DiagnosticBundleRequest`, `DiagnosticManifest`, `DiagnosticSummary`), **14** port contracts, error taxonomy | *(none)* | `serde 1.0.229`, `serde_json 1.0.154`, `uuid 1.29.3`, `chrono 0.4.45`, `thiserror 2.0.21` |
 | `ikshaka-bus` | Bounded multi-priority `tokio` channels, backpressure shedding, `redb` durable escalation/command outbox | `ikshaka-core` | `tokio 1.54.1`, `redb 5.0.1`, `bytes 1.12.2`, `tracing 0.1.44` |
-| `ikshaka-storage` | Tiered persistence: operational SQLite WAL + FTS5, `redb` offsets, DuckDB/Arrow analytics, LanceDB IoC vectors, `zstd`+`sha2` blob vault, OS keyring | `ikshaka-core` | `rusqlite 0.43.0`, `redb 5.0.1`, `duckdb 1.20001.0`, `arrow 60.2.0`, `lancedb 0.42.1`, `zstd 0.14.5`, `sha2 0.11.3`, `keyring 4.2.0` |
-| `ikshaka-policy` | Autonomy matrix, `ApprovalGate`, instant `AtomicBool` `KillSwitch`, OpenUI `Effect` filter, domain allowlist & PII scrubber, `DiagnosticScrubber`, `DiagnosticBundleBuilder` (offline `.tar.gz`/`.zip`, byte caps), pre-filled issue URL guard (`<= 2,000` bytes) | `ikshaka-core`, `ikshaka-storage` | `tokio 1.54.1`, `zeroize 1.9.2`, `sha2 0.11.3`, `tracing 0.1.44`, `flate2 1.1.11`, `tar 0.4.46`, `zip 9.9.0` (`default-features = false, features = ["deflate-flate2"]`), `url 2.5.9` |
-| `ikshaka-ingest` | Modular adapters for Velociraptor, Suricata, Zeek, OTLP, and custom JSONL/syslog; timestamp skew & `EventEnvelope` v1 normalizer | `ikshaka-core`, `ikshaka-bus`, `ikshaka-policy`, `ikshaka-storage` | `tonic 0.14.9`, `prost 0.14.6`, `opentelemetry-proto 0.33.1`, `tokio-tungstenite 0.30.0`, `redis 1.8.3`, `notify 9.0.0`, `rustls 0.23.48` |
-| `ikshaka-graph` | Sliding-window `EntityGraph` builder (`host`, `ip`, `proc`, `user`, `file`), structural & temporal anomaly scoring | `ikshaka-core` | `petgraph 0.8.3` |
-| `ikshaka-triage` | Stage 1 fast triage: deterministic rule/dedup pre-filter, subgraph window serializer, `POST /v1/systemone` client (`Kev`, `SemIf-OpenJev` sidecar, `Jev`) & capability routing (`noul`/`choice<=16` vs `score`/`box`), verdict emitter | `ikshaka-core`, `ikshaka-bus`, `ikshaka-graph`, `ikshaka-policy`, `ikshaka-chatboard` | `reqwest 0.13.5`, `systemone 0.2.0` / `typesafe-systemone 0.2.0`, `tokio 1.54.1` |
+| `ikshaka-storage` | Lean default core: operational SQLite WAL + FTS5, `redb` offsets, `zstd`+`sha2` `ArtifactVault`, OS `keyring`, BYO external sink exporters (Parquet/OTLP/ClickHouse/S3); optional Cargo features `analytics-duckdb` (`duckdb`/`arrow`) & `vector-lancedb` (`lancedb`) | `ikshaka-core` | `rusqlite 0.43.0`, `redb 5.0.1`, `zstd 0.14.5`, `sha2 0.11.3`, `keyring 4.2.0`; optional: `duckdb 1.20001.0`, `arrow 60.2.0`, `lancedb 0.42.1` |
+| `ikshaka-policy` | `Strict` / `Balanced` / `Flexible` security profiles, risk-based `ApprovalGate` bound to `(operation, args_digest, target, session_id)` + revocation, instant `AtomicBool` `KillSwitch`, OpenUI `Effect` filter, SSRF/domain allowlist & PII scrubber, `DiagnosticScrubber`, `DiagnosticBundleBuilder` (`.tar.gz`/`.zip`, `<= 2 MiB`/`<= 512 KiB`), `<= 2,000`-byte pre-filled URL guard | `ikshaka-core`, `ikshaka-storage` | `tokio 1.54.1`, `zeroize 1.9.2`, `sha2 0.11.3`, `tracing 0.1.44`, `flate2 1.1.11`, `tar 0.4.46`, `zip 9.9.0` (`default-features = false, features = ["deflate-flate2"]`), `url 2.5.9` |
+| `ikshaka-sandbox` | OS & container isolation enforcement for Stage 2 & media sub-tools: Linux `bubblewrap`/namespaces, macOS Seatbelt, Windows AppContainer/Job Objects, hardened non-root Docker/Podman runner (`--cap-drop=ALL`, `no-new-privileges`, cgroups) | `ikshaka-core`, `ikshaka-policy` | `tokio 1.54.1`, `tracing 0.1.44` |
+| `ikshaka-extensions` | Isolated dynamic tool, MCP server & skill lifecycle (`Discovery -> Preview -> O_NOFOLLOW Quarantine -> Security Inspect -> Dependency/Lockfile Validation -> Permission Review -> Approval -> Isolated Version-Pinned Install -> Audit -> Rollback`), zero core mutation | `ikshaka-core`, `ikshaka-policy`, `ikshaka-storage` | `sha2 0.11.3`, `tokio 1.54.1`, `serde_json 1.0.154` |
+| `ikshaka-ingest` | Modular adapters (`Velociraptor` mTLS, `Suricata` EVE, `Zeek` JSON/WS/ZMQ, `OTLP` `:4317`/`:4318`) + universal JSONL / TLS Syslog / Webhook / OCSF-ECS receivers with declarative `connectors/*.toml` mapping profiles & `0600` UDS/mTLS BYO collector socket | `ikshaka-core`, `ikshaka-bus`, `ikshaka-policy`, `ikshaka-storage` | `tonic 0.14.9`, `prost 0.14.6`, `opentelemetry-proto 0.33.1`, `tokio-tungstenite 0.30.0`, `redis 1.8.3`, `notify 9.0.0`, `rustls 0.23.48`, `toml 0.9.8` |
+| `ikshaka-graph` | Sliding-window `EntityGraph` builder (`Host`, `Ip`, `Domain`, `Process`, `User`, `FileHash`), structural & temporal anomaly scoring | `ikshaka-core` | `petgraph 0.8.3` |
+| `ikshaka-triage` | Stage 1 fast triage: deterministic rule/dedup pre-filter, subgraph window serializer, single pure-Rust `POST /v1/systemone` BYO client (System-1 models only) & capability/context routing | `ikshaka-core`, `ikshaka-bus`, `ikshaka-graph`, `ikshaka-policy`, `ikshaka-chatboard` | `reqwest 0.13.5`, `systemone 0.2.0` / `typesafe-systemone 0.2.0`, `tokio 1.54.1` |
 | `ikshaka-chatboard` | Shared Stage 1–2 RSS threat-intel hub: feed polling, IoC extraction, cross-agent dialogue channel, human note injection | `ikshaka-core`, `ikshaka-bus`, `ikshaka-storage` | `feed-rs 3.1.0`, `reqwest 0.13.5`, `tokio 1.54.1` |
-| `ikshaka-investigate` | Stage 2 deep investigator: `hermes acp` process/sandbox supervisor, ACP `request_permission` bridge, `rmcp` MCP host, gated browser proxy | `ikshaka-core`, `ikshaka-bus`, `ikshaka-policy`, `ikshaka-chatboard`, `ikshaka-storage` | `agent-client-protocol 5.6.1`, `agent-client-protocol-schema 1.22.0`, `rmcp 3.12.1`, `tokio 1.54.1` |
-| `ikshaka-ui-core` | OpenUI Lang streaming parser & `LibrarySpec` prompt generator, `Effect` policy adapter, dynamic `EntityGraph` layout solver, multimodal decoder (image/video/file), `DiagnosticPreview` view-model & pre-filled GitHub Issue URL builder (`url 2.5.9` via `ikshaka-policy` `@OpenUrl` gate) | `ikshaka-core`, `ikshaka-policy`, `ikshaka-storage` | `openui-lang 0.1.1`, `everruns-openui 0.17.26`, `image 0.25.10`, `gstreamer 0.25.4`, `gstreamer-video 0.25.4`, `gstreamer-app 0.25.2`, `petgraph 0.8.3` |
-| `ikshaka-gui` | Native desktop workstation (GUI) + Wayland/XDG portal capture + QUIC remote daemon client | `ikshaka-core`, `ikshaka-ui-core`, `ikshaka-policy` | `iced 0.14.0` (`canvas`, `image`, `svg`, `markdown`, `tokio`), `quinn 0.11.12`, `rustls 0.23.48`, `ashpd 0.14.3`, `reis 0.7.1` |
-| `ikshaka-tui` | Native SSH-ready terminal workspace (TUI) with Kitty/Sixel/halfblock image/keyframe rendering & vector graph canvas | `ikshaka-core`, `ikshaka-ui-core`, `ikshaka-policy` | `ratatui 0.30.2`, `crossterm 0.29.0`, `ratatui-image 12.0.0` (`default-features = false`), `quinn 0.11.12` |
-| `ikshaka-daemon` *(bin: `ikshakad`)* | Headless orchestrator daemon wiring ingestion, Stage 1, Stage 2, Chatboard, Storage, Policy (incl. bounded in-memory `tracing` ring buffer for opt-in diagnostic capture), and QUIC/axum control endpoints | All non-UI library crates + `ikshaka-ui-core` | `tokio 1.54.1`, `quinn 0.11.12`, `axum 0.8.9`, `clap 4.6.10`, `tracing-subscriber 0.3.23` |
-| `ikshaka-cli` *(bin: `ikshaka`)* | Unified operator binary launching native GUI (`iced`), TUI (`ratatui`), local attach, headless CLI/status commands, or offline `ikshaka diag export` (works even when `ikshakad` is down) | `ikshaka-core`, `ikshaka-policy`, `ikshaka-ui-core`, `ikshaka-gui`, `ikshaka-tui` | `clap 4.6.10`, `quinn 0.11.12`, `tokio 1.54.1` |
+| `ikshaka-investigate` | Pluggable `AgentTransport` host (Local OS sandbox, Container hardened, Remote SSH/mTLS ACP), `hermes acp` JSON-RPC bridge, embedded `ikshaka-mcp` gateway (`rmcp`), gated outbound browser/HTTP proxy | `ikshaka-core`, `ikshaka-bus`, `ikshaka-policy`, `ikshaka-sandbox`, `ikshaka-extensions`, `ikshaka-chatboard`, `ikshaka-storage` | `agent-client-protocol 5.6.1`, `agent-client-protocol-schema 1.22.0`, `rmcp 3.12.1`, `tokio 1.54.1` |
+| `ikshaka-openui` | Modular OpenUI pipeline (`OpenUI definitions -> openui-lang 0.1.1 Parser -> IR -> Component Registry`), `Effect` policy adapter, dynamic `EntityGraph` layout solver, pure-Rust `MediaAnalyzer` (`image 0.25.10`, magic-bytes/PCAP/ELF + sandboxed external `ffmpeg`/`ffprobe`, optional `video-gstreamer`), `DiagnosticPreview` view-model | `ikshaka-core`, `ikshaka-policy`, `ikshaka-storage` | `openui-lang 0.1.1`, `image 0.25.10`, `petgraph 0.8.3`, `url 2.5.9`; optional: `gstreamer 0.25.4` |
+| `ikshaka-tui` | `Ratatui Renderer` consuming `ikshaka-openui` IR (`ratatui 0.30.2`, `crossterm 0.29.0`, `ratatui-image 12.0.0` Kitty/Sixel/halfblock, Braille/Octant `EntityGraph`), 14 UI states, `DiagnosticPreview` SSH/copyable-URL fallback, `quinn` mTLS daemon client | `ikshaka-core`, `ikshaka-openui`, `ikshaka-policy` | `ratatui 0.30.2`, `crossterm 0.29.0`, `ratatui-image 12.0.0` (`default-features = false`), `quinn 0.11.12`, `rustls 0.23.48` |
+| `ikshaka-daemon` *(bin: `ikshakad`)* | Headless backend orchestrator: ingestion, Stage 1, Stage 2, Chatboard, Storage, Policy, Extensions, Sandbox, `/v1/system` control/status API (`axum`), `0600` UDS & `quinn` QUIC mTLS — **zero GUI, desktop graphics, Iced, GTK, Wayland, Vulkan, or TUI deps** | All backend library crates (`core`..`investigate` + `policy`/`sandbox`/`extensions`) | `tokio 1.54.1`, `quinn 0.11.12`, `rustls 0.23.48`, `axum 0.8.9`, `clap 4.6.10`, `tracing-subscriber 0.3.23` |
+| `ikshaka-cli` *(bin: `ikshaka`)* | Single operator binary: independent conventional CLI commands/automation (`status`, `diag export`, `kill`, `profile`, `approve`) + interactive `ratatui`/OpenUI TUI (`ikshaka-tui` + `ikshaka-openui`) attaching via local `0600` UDS or remote `quinn` QUIC mTLS | `ikshaka-core`, `ikshaka-policy`, `ikshaka-openui`, `ikshaka-tui` | `clap 4.6.10`, `quinn 0.11.12`, `rustls 0.23.48`, `tokio 1.54.1` |
 
-### Port Contracts Matrix
+### Port Contracts Matrix (`14` Ports Defined in `ikshaka-core`)
 
-| Port Name (Defined in `ikshaka-core`) | Primary Inputs | Primary Outputs | Invariants | Failure Mode & Handling |
+| Port Name | Primary Inputs | Primary Outputs | Invariants | Failure Mode & Handling |
 |---|---|---|---|---|
-| `TelemetrySource` | Sensor config, mTLS/credentials handle | Stream of raw normalized `EventEnvelope` batches | Non-blocking async pull/push; monotonic ingest cursor persisted in `redb` | Sensor disconnect triggers exponential backoff + `SourceDegraded` status event; never panics daemon |
-| `EventBus` | Prioritized `BusMessage` (`CriticalAlert`, `Escalation`, `Telemetry`, `UiDelta`) | Bounded per-consumer channel receivers | High-priority alerts/kill-switch messages never dropped behind low-severity telemetry | Bounded queue full triggers severity-tiered shedding + counter metric |
+| `TelemetrySource` | Sensor config / TOML mapper, mTLS/credentials handle | Stream of normalized `EventEnvelope` batches | Non-blocking async pull/push; monotonic ingest cursor persisted in `redb` | Disconnect triggers exponential backoff + `SourceDegraded` status; never panics daemon |
+| `EventBus` | Prioritized `BusMessage` (`CriticalAlert`, `Escalation`, `Telemetry`, `UiDelta`) | Bounded per-consumer channel receivers | High-priority alerts/kill-switch messages never dropped behind low-severity telemetry | Bounded queue full triggers severity-tiered shedding + `TelemetryShed` counter |
 | `EntityGraphEngine` | `EventEnvelope` stream + query viewport/root entity | Updated `EntityGraph` snapshot + anomaly score vector | Bounded sliding window (time + max nodes/edges) prevents unbounded RAM growth | Window overflow evicts oldest low-degree benign nodes first |
-| `System1Classifier` | Condensed incident JSON window (`<=4,000` tokens for `SemIf-OpenJev` fail-closed no-truncation, `<=6k` `Kev<=9B`, `<=48k` `Kev-27B`/`Jev`) + question list (`noul` / `choice<=16` for `SemIf`) | Calibrated `TriageVerdict` (`Benign`, `ImmediateContainment`, `EscalateStage2`) | Enforces model's validated context cap & primitive support before HTTP/UDS dispatch; `SemIf` injects `"insufficient"` option + offline `calibrate.py` scaling + `petgraph` floors; rejects `score`/`box` on `SemIf` (`HTTP 422`) | Timeout / HTTP 5xx / 422 fails safe by escalating ambiguous high-severity clusters to Stage 2 or human queue |
-| `DeepAgentSession` | Escalation bundle + RSS context + multimodal artifact refs | Streaming `AgentMessageChunk`, OpenUI chunks, tool calls, permission requests | Always runs inside isolated sandbox with read-only skills/config mounts | Crash or timeout logs forensic checkpoint to SQLite + alerts Stage 3 |
-| `ChatboardHub` | Feed items (`feed-rs`), Stage 1 IoC notices, Stage 2 hypotheses, human notes | Deduplicated `ChatboardPost` stream + FTS5 search results | Immutable timestamped append log; provenance tag (`rss`, `stage1`, `stage2`, `human`) mandatory | Feed fetch error degrades individual feed status without halting agent collaboration |
-| `ApprovalGate` | `ApprovalRequest` (tool/MCP/skill/containment/egress/OpenUI `Mutation`) | Signed `ApprovalTicket` (`AllowOnce`, `AllowScopedSession`, `Deny`) | Blocks caller synchronously until human decision or timeout/kill-switch | Timeout defaults strictly to **Deny** |
-| `KillSwitch` | Human hotkey/UI trigger (`KillTriggerSource`) | Global `AtomicBool` flip + broadcast `HaltSignal` | Lock-free read (`SeqCst`/`Acquire`) on every containment/tool dispatch path | Cannot be cleared by Stage 1 or Stage 2; requires explicit human reset |
-| `OpenUiRenderer` | Streaming OpenUI Lang text + `LibrarySpec` + live data queries | Native `iced` or `ratatui` widget tree + filtered `Effect` list | Zero HTML/JS execution; all `Mutation`/`@Run`/`@OpenUrl` pass through `ikshaka-policy` | Malformed OpenUI chunk falls back to safe raw Markdown/JSON text view |
-| `MediaAnalyzer` | Raw file path / byte stream (image, video, PCAP, binary, document) | `ArtifactManifest` (MIME/magic, SHA-256, extracted keyframes/metadata, bounded preview) | Bounded decode memory/frame caps; zero arbitrary code execution on untrusted files | Corrupt/unsupported format still yields safe SHA-256 + bounded hex/strings summary |
-| `ArtifactVault` | Raw bytes / media blob + retention class | Content-addressed `ArtifactId` (`sha256:...`) + compressed storage handle | Immutable write-once content addressing (`zstd 0.14.5` + `sha2 0.11.3`) | Disk watermark triggers retention policy warning before refusing non-critical raw telemetry |
-| `DiagnosticExporter` | `DiagnosticBundleRequest` (per-report `include_verbose_logs: bool` default `false`, format `.tar.gz`/`.zip`, sanitized `system_summary`, optional bounded `tracing` ring buffer) | `DiagnosticPreview` (file list, byte sizes, `redaction_counts`, scrubbed log lines, pre-filled GitHub Issue URL `<= 2,000` bytes) + local archive `ikshaka-diag-<timestamp>.tar.gz`/`.zip` | **Zero** `api.github.com` calls; **zero** GitHub tokens in `keyring`/config/env; `include_verbose_logs` defaults `false` per report (never persisted globally); dual-pass `DiagnosticScrubber` + `ArtifactVault`/`raw_ref` exclusion; caps `<= 2 MiB` uncompressed / `<= 512 KiB` compressed (drop oldest log lines first + `truncated: true`); mandatory user preview before write or `@OpenUrl` | Oversize/unredacted payload fails closed; unreachable `ikshakad` falls back to local `ikshaka` offline export; SSH TUI displays copyable URL + local path fallback |
+| `System1Classifier` | Condensed incident JSON window sized to BYO endpoint (`<=4k` SemIf, `<=6k` `Kev<=9B`, `<=48k` `Kev-27B`/`Jev`) + System-1 questions | Calibrated `TriageVerdict` (`Benign`, `ImmediateContainment`, `EscalateStage2`) | Pure-Rust `POST /v1/systemone` only (strictly non-autoregressive System-1 models); enforces capability & context bounds pre-dispatch | Timeout / HTTP 5xx / 422 trips circuit breaker -> `System1Degraded` + `HumanReviewBacklog` |
+| `AgentTransport` | BYO runtime config (`LocalSandbox`, `HardenedContainer`, `RemoteSshMtls`) + session limits | Authenticated bidirectional stdio/stream channel + environment/mount attestation | Pluggable transport abstraction; enforces sandbox on Local/Container and strict gateway auth on Remote | Launch/auth/sandbox violation fails closed before any agent turn runs |
+| `DeepAgentSession` | Escalation bundle + RSS context + multimodal artifact refs + `ikshaka-mcp` tools | Streaming `AgentMessageChunk`, OpenUI declarations, tool calls, permission requests | Runtime-agnostic session trait (`hermes acp` initial implementation); zero fork/edit of user's Hermes code | Crash/timeout logs forensic checkpoint to SQLite + alerts Stage 3 |
+| `ExtensionManager` | Discovery manifest (MCP server, skill, tool package) + target risk tier | Quarantined artifact, inspection report, pinned version install, or rollback state | Isolated off-sandbox `O_NOFOLLOW` quarantine, hash/dependency validation, non-core install dir, human approval mandatory | Inspection/validation/approval failure purges quarantine cleanly and logs audit event |
+| `ChatboardHub` | Feed items (`feed-rs`), Stage 1 IoC notices, Stage 2 hypotheses, human notes | Deduplicated `ChatboardPost` stream + FTS5 search results | Immutable timestamped append log; provenance tag (`rss`, `stage1`, `stage2`, `human`) mandatory | Feed fetch error degrades individual feed status without halting collaboration |
+| `ApprovalGate` | `ApprovalRequest` + active `SecurityProfile` (`Strict`/`Balanced`/`Flexible`) | Signed `ApprovalTicket` bound to `(op, args_digest, target, session_id)` or `Revocation` | Risk-based evaluation; low-risk reads skip friction, sensitive writes/tools/egress enforce explicit policy; timeout = `Deny` | Timeout, mismatch, revocation, or `KillSwitch` strictly rejects execution |
+| `KillSwitch` | Human hotkey/CLI/UI trigger (`KillTriggerSource`) | Global `AtomicBool` flip + broadcast `HaltSignal` | Lock-free `SeqCst`/`Acquire` check before every containment/tool/extension dispatch | Cannot be cleared by Stage 1 or Stage 2; requires explicit human reset |
+| `OpenUiPipeline` | Streaming OpenUI Lang text + `ComponentRegistry` + live queries | Platform-neutral `OpenUiIr` node tree + `Effect` list for `Ratatui` renderer | Zero HTML/JS/desktop GUI; strictly modular so conventional CLI never initializes it | Malformed OpenUI chunk falls back to safe plain Markdown/JSON text view |
+| `MediaAnalyzer` | Raw file path / byte stream (image, video, PCAP, ELF/PE, document) | `ArtifactManifest` (MIME/magic, SHA-256, extracted keyframes/metadata, bounded preview) | Pure-Rust default decode; video keyframes via sandboxed external `ffmpeg`/`ffprobe` (optional `video-gstreamer`), graceful fallback if absent | Corrupt/unsupported/no-ffmpeg still yields safe SHA-256 + bounded hex/strings summary |
+| `ArtifactVault` | Raw bytes / media blob + retention class | Content-addressed `ArtifactId` (`sha256:...`) + compressed handle | Immutable write-once content addressing (`zstd 0.14.5` + `sha2 0.11.3`), `0400`/`0600` non-exec | Disk watermark warns operator before shedding oldest `P2` raw telemetry |
+| `DiagnosticExporter` | `DiagnosticBundleRequest` (per-report `include_verbose_logs` default `false`, `.tar.gz`/`.zip`, `system_summary`) | `DiagnosticPreview` + `<= 2 MiB`/`<= 512 KiB` scrubbed archive + `<= 2,000`-byte pre-filled GitHub Issue URL | **Zero** `api.github.com` calls or GitHub tokens; dual-pass scrub; `ArtifactVault`/`raw_ref` excluded; mandatory preview before export | Oversize/unredacted payload fails closed; works offline in `ikshaka diag export` even when `ikshakad` is down |
 
 ---
 
 ## 3. Canonical Security Event Schema (`EventEnvelope` v1)
 
-Because OpenTelemetry `security-rule` semantic conventions (`v1.45.0`) remain `stability: development`, and Velociraptor/Suricata/Zeek emit incompatible native payloads, `ikshaka-ingest` normalizes every inbound record into a versioned internal **`EventEnvelope` v1**:
+Because OpenTelemetry `security-rule` semantic conventions (`v1.45.0`) remain `stability: development`, and Velociraptor/Suricata/Zeek/Falco/Wazuh emit incompatible native payloads, `ikshaka-ingest` normalizes every inbound record into a versioned internal **`EventEnvelope` v1**:
 
 | Field | Type / Format | Required | Purpose & Normalization Rule |
 |---|---|---|---|
@@ -122,11 +122,11 @@ Because OpenTelemetry `security-rule` semantic conventions (`v1.45.0`) remain `s
 | `schema_version` | Integer (`1`) | Yes | Explicit schema evolution tag |
 | `ingest_ts` | RFC 3339 UTC timestamp | Yes | Daemon clock at normalization |
 | `source_ts` | RFC 3339 UTC timestamp | Yes | Sensor timestamp; clock skew >`5s` flagged in `quality_flags` without rejecting event |
-| `source_kind` | Enum (`velociraptor \| suricata \| zeek \| otel \| custom`) | Yes | Origin adapter identifier |
+| `source_kind` | Enum (`velociraptor \| suricata \| zeek \| otel \| syslog \| jsonl \| webhook \| ocsf \| custom`) | Yes | Origin adapter / declarative profile identifier |
 | `source_instance` | String | Yes | Sensor host/cluster name (e.g., `zeek-dmz-01`) |
 | `host_id` | String | Conditional | Canonical endpoint identifier (`client_id` or `host.id`) |
 | `tenant_scope` | String | Yes | Environment/network enclave boundary (`prod-corp`, `dmz`, `lab`) |
-| `severity` | Enum (`info \| low \| medium \| high \| critical`) | Yes | Unified 5-tier severity mapped from Suricata priority / Zeek notice / OTel severity |
+| `severity` | Enum (`info \| low \| medium \| high \| critical`) | Yes | Unified 5-tier severity mapped from source priority |
 | `confidence` | Float (`0.0..=1.0`) | Yes | Source reliability / rule fidelity weight |
 | `entities` | Array of `EntityRef` (`kind`, `id`, `label`, `attributes`) | Yes | Typed graph vertices (`Host`, `Ip`, `Domain`, `Process`, `User`, `FileHash`, `Rule`) |
 | `network_tuple` | Optional struct (`src_ip`, `src_port`, `dst_ip`, `dst_port`, `proto`, `flow_id`) | No | Normalized 5-tuple + flow correlation ID |
@@ -137,159 +137,160 @@ Because OpenTelemetry `security-rule` semantic conventions (`v1.45.0`) remain `s
 | `redaction_state` | Enum (`raw_local \| pii_scrubbed`) | Yes | Indicates whether `ikshaka-policy` PII/secret scrubber ran prior to Hybrid cloud egress |
 | `integrity_sha256` | 64-char hex digest | Yes | Digest over canonical serialized envelope for tamper-evident audit trails |
 
-**Normalization & Hybrid Redaction Rules:**
-- **Timestamp Skew:** Preserve raw `source_ts` alongside `ingest_ts`; mark skewed events `clock_skew_warn` so Stage 1 graph windows use `ingest_ts` for ordering while retaining `source_ts` for forensics.
-- **PII / Secret Scrubbing Hook:** Before any `EventEnvelope` or Stage 1 window leaves an on-prem perimeter in **Hybrid** mode (e.g., to TypeSafe Jev or a cloud LLM), `ikshaka-policy` strips bearer tokens, private keys, password fields, and configurable PII patterns, marking `redaction_state = pii_scrubbed` and recording a local mapping table only on-prem.
-
 ---
 
-## 4. Event Bus & Tiered Storage Architecture
+## 4. Event Bus & Lean Tiered Storage Architecture
 
 ### 4.1 Internal Event Bus (`ikshaka-bus`)
-- **Bounded Channel Topology:** Uses separate bounded `tokio::sync::mpsc` queues per stage (`ingest -> graph/triage`, `triage -> investigate`, `any -> policy/audit`) and a `tokio::sync::broadcast` bus for Stage 3 live UI subscribers.
+- **Bounded Channel Topology:** Uses separate bounded `tokio::sync::mpsc` queues per stage (`ingest -> graph/triage`, `triage -> investigate`, `any -> policy/audit`) and an un-sheddable `P0` control watch/broadcast path for `KillSwitch` and `ApprovalGate` alongside a `tokio::sync::broadcast` stream for Stage 3 TUI subscribers.
 - **Priority Backpressure Policy (Never OOM):**
   - **Tier P0 (Never Drop):** Kill-switch signals, `ApprovalRequest`/`ApprovalTicket`, `critical`/`high` alerts, and Stage 1→2 escalations.
   - **Tier P1 (Coalesce/Spill):** `medium` alerts spill to a bounded `redb 5.0.1` WAL queue on disk if RAM channels hit 80% capacity.
-  - **Tier P2 (Sample/Drop):** `info`/`low` baseline telemetry (e.g., high-volume `conn.log` or OTel metrics) is deterministically sampled/dropped first under overload, emitting an explicit `TelemetryShed` warning to Stage 3.
-- **Durable Outbox (`redb 5.0.1`):** Stage 1→2 escalations and containment commands are written atomically to `redb` before dispatch and acknowledged only upon completion, guaranteeing crash-safe idempotent replay on daemon restart.
+  - **Tier P2 (Sample/Drop):** `info`/`low` baseline telemetry is deterministically sampled/dropped first under overload, emitting an explicit `TelemetryShed` counter warning to Stage 3.
+- **Durable Outbox (`redb 5.0.1`):** Stage 1→2 escalations and containment commands are written atomically to `redb` before dispatch and acknowledged only upon completion.
 
-### 4.2 Tiered Storage (`ikshaka-storage`)
+### 4.2 Lean Default Core + Pluggable Analytical Sinks (`ikshaka-storage`)
 
-| Storage Tier | Engine & Crate | Data Stored | Retention & Access Pattern |
+To keep default builds fast, dependency-light, and well within `8 GB` OBS build constraints, `ikshaka-storage` ships a **lean pure-Rust/SQLite default core** and routes heavy long-horizon hunting to **BYO external analytical sinks** (or strictly opt-in Cargo features):
+
+| Storage Tier | Default / Feature | Engine & Crate | Data Stored |
 |---|---|---|---|
-| **Hot Operational & Search** | `rusqlite 0.43.0` (WAL + FTS5) | Active incidents, `ApprovalTicket` audit ledger, `ChatboardPost` history + full-text IoC/CVE search, entity watchlist | Synchronous ACID audit commits; 30–90 day hot window |
-| **Embedded Outbox & Cursors** | `redb 5.0.1` | Sensor ingest offsets, Stage 1→2 escalation outbox, deduplication bloom/LRU snapshots | Zero-copy B-tree KV; crash-recovery on startup |
-| **Analytical Telemetry Lake** | `duckdb 1.20001.0` + `arrow 60.2.0` | Partitioned Parquet archives of `EventEnvelope` history for long-horizon VQL/SQL hunting & Stage 2 forensics | Columnar batch append every 60s / 64 MB; 90–365+ day retention |
-| **Semantic IoC / Incident Memory** | `lancedb 0.42.1` *(optional)* | Embeddings of past incident summaries, playbooks, and Chatboard threat-intel briefs | Local vector similarity lookup during Stage 2 investigation |
-| **Multimodal & Raw Blob Vault** | Filesystem + `zstd 0.14.5` + `sha2 0.11.3` | PCAP slices, screenshots, video keyframes, raw Suricata/Velociraptor evidence blobs, Hermes session transcripts | Write-once content-addressed (`sha256` sharded directories) |
-| **Secret & Credential Store** | `keyring 4.2.0` | API tokens (`Jev`, `KEV_API_KEY`, `SEMIF_API_KEY`, cloud LLM, RSS auth), mTLS key passphrases, QUIC cluster secret pins *(explicitly excludes any GitHub API/PAT tokens — R3 zero-token invariant)* | OS SecretService (Linux), Keychain (macOS), Credential Manager (Windows) + `zeroize 1.9.2` in RAM |
+| **Hot Operational, Audit & FTS5** | **Default** | `rusqlite 0.43.0` (WAL + FTS5) | Active incidents, hash-chained `ApprovalTicket` & `ExtensionManifest` audit ledger, `ChatboardPost` history + FTS5 IoC search, entity watchlist |
+| **Embedded Outbox & Cursors** | **Default** | `redb 5.0.1` | Sensor ingest offsets, Stage 1→2 escalation outbox, deduplication LRU snapshots |
+| **Multimodal & Raw Blob Vault** | **Default** | Filesystem + `zstd 0.14.5` + `sha2 0.11.3` | Content-addressed (`sha256`, `0400`/`0600`) PCAP slices, screenshots, keyframes, raw telemetry payloads, session transcripts |
+| **Secret & Credential Store** | **Default** | `keyring 4.2.0` + `zeroize 1.9.2` | BYO Stage 1 keys, Velociraptor mTLS pins, QUIC/SSH/ACP short-lived credentials, RSS auth *(explicitly zero GitHub tokens)* |
+| **BYO External Analytical Sinks** | **Default (Pluggable)** | Pure-Rust NDJSON / OTLP / HTTP exporters | Streams aged `EventEnvelope` batches to operator-managed Parquet/S3 object storage, ClickHouse, or external OTLP collectors without C++ bloat |
+| **Optional Embedded Analytics / Vector** | Optional features (`analytics-duckdb`, `vector-lancedb`) | `duckdb 1.20001.0` + `arrow 60.2.0`, `lancedb 0.42.1` | Off by default; compiled only when operators explicitly enable embedded single-node Parquet/vector hunting |
 
 ---
 
 ## 5. End-to-End 3-Stage Pipeline Design
 
-### 5.1 Ingestion Plane (`ikshaka-ingest`)
-- **Velociraptor Adapter:** Connects via `tonic 0.14.9` mTLS `:8001` (`api/proto/api.proto`). Streams `WatchEvent` (JSONL) for live alerts and runs scoped `Query` (`VQLCollectorArgs`) / `VFSGetBuffer` on demand. Enforces dual client certificates (read-only ingestion vs. policy-gated response).
-- **Suricata Adapter:** Tails EVE JSON via `unix_stream` (default Linux/macOS), file watch (`notify 9.0.0`), or `redis 1.8.3` Streams (`XREADGROUP`) from external `suricata-8.0.8` processes (Npcap/WinDivert on Windows).
-- **Zeek Adapter:** Ingests JSON logs (`LogAscii::use_json=T`), `Cluster::listen_websocket()` (`tokio-tungstenite 0.30.0`, Zeek 9.0 compliant), or ZeroMQ cluster feeds on Linux/macOS/remote sensors.
-- **OpenTelemetry Adapter:** Hosts embedded OTLP gRPC (`:4317`) and OTLP/HTTP (`:4318`) receivers using `opentelemetry-proto 0.33.1`, translating `LogRecord`, `Span`, and `Metric` security signals into `EventEnvelope` v1.
-- **Extensible Adapter Contract:** Any custom JSONL, Syslog, or Webhook producer implements `TelemetrySource` and feeds the same normalization + deduplication pipeline.
+### 5.1 Modular & Declarative Ingestion Plane (`ikshaka-ingest`)
+- **Core Modular Adapters (Cargo-feature selectable):**
+  - **Velociraptor (`v0.77.4`):** `tonic 0.14.9` mTLS `:8001` (`api.proto`), dual RO (`DISABLE_DANGEROUS_API_CALLS`) vs. policy-gated RW client certs.
+  - **Suricata (`8.0.8`):** External OS process/appliance emitting EVE JSON via `unix_stream`, file (`notify 9.0.0`), or `redis 1.8.3` Streams (`XREADGROUP`).
+  - **Zeek (`v9.0.2` / `v8.0.12`):** JSON logs, `Cluster::listen_websocket()` (`tokio-tungstenite 0.30.0`), or ZeroMQ (first-class on Linux/macOS/remote sensors; remote WS/JSON on Windows).
+  - **OpenTelemetry (`0.33.1`):** Embedded Rust OTLP gRPC (`:4317`) and OTLP/HTTP (`:4318`) collector.
+- **Extensible Zero-Recompile Collector Layer ("Many More" Open-Source Tools):**
+  - Universal **JSONL tailer**, **TLS Syslog (`RFC 5424`) receiver**, **authenticated HTTP Webhook / OCSF-ECS receiver**, and a **`0600` UDS / mTLS `EventEnvelope` BYO socket**.
+  - **Declarative TOML Field-Mapping Profiles (`connectors/*.toml`):** Operators add profiles for **Falco**, **Wazuh**, **osquery**, **Sysmon**, **Tetragon**, **Auditd**, or custom JSON/OCSF streams without recompiling Rust crates.
 
-### 5.2 Stage 1 — Fast Triage (`ikshaka-graph` + `ikshaka-triage`)
-1. **Deterministic Pre-Filter:** Deduplicates repetitive benign noise, evaluates local Chatboard hot-IoC watchlists (e.g., known CISA KEV CVE exploits or C2 IPs), and suppresses sub-threshold telemetry bursts.
-2. **Graph Anomaly Scoring (`petgraph 0.8.3`):** Maintains a sliding-window directed multi-graph (`EntityGraph`) linking `Host`, `Ip`, `Domain`, `Process`, `User`, and `FileHash` vertices. Computes real-time structural features:
-   - Fan-out / degree spikes (port scanning, credential stuffing)
-   - Lateral-movement path hops (`User -> Host A -> Host B -> Process`)
-   - Periodic edge cadence (C2 beaconing regularity)
-   - Rare parent-child process tree anomalies (`winword.exe -> powershell.exe`)
-3. **System 1 Classification (`POST /v1/systemone` via `reqwest 0.13.5`):** Only condensed, anomalous subgraph windows (`<=4,000` tokens fail-closed without truncation for `SemIf-OpenJev` on `127.0.0.1:8010` / `0600` UDS; `<=6,000` tokens for `Kev-4B/9B` on `127.0.0.1:8009`; `<=48,000` tokens for `Kev-27B` or `Jev`) are sent to the System 1 endpoint. `Kev`/`Jev` support `noul`/`choice`/`score` (`Jev` adds gated `box`), whereas `SemIf-OpenJev` accepts `noul` and `choice` (`2..16` options, including `"insufficient"`) and rejects `score`/`box` (`HTTP 422`), applying offline `benchmarks/calibrate.py` temperature scaling and `petgraph` deterministic anomaly floors.
-4. **Verdict & Immediate Action:**
-   - `Benign` (high calibrated confidence): archived to DuckDB, no escalation.
-   - `ImmediateContainment` (high confidence + low blast radius + permitted by autonomy policy): executes bounded TTL mitigation (e.g., temporary IP block or rate-limit) and logs reversible state. Uncalibrated/frozen `SemIf-OpenJev` locks Tier 1 `ImmediateContainment` to `Human-Approved` by default until offline `calibrate.py` SOC temperature scaling + `petgraph` floors are verified.
-   - `EscalateStage2` (suspicious, uncertain, or high-blast-radius): atomically writes incident + subgraph snapshot to `redb` outbox and notifies Stage 2 + Stage 3.
+### 5.2 Stage 1 — Fast Triage (`ikshaka-graph` + `ikshaka-triage`, System-1 Only)
+1. **Deterministic Pre-Filter:** Deduplicates repetitive benign noise, evaluates Chatboard hot-IoC watchlists, and suppresses sub-threshold telemetry bursts.
+2. **Graph Anomaly Scoring (`petgraph 0.8.3`):** Sliding-window `EntityGraph` computes fan-out degree spikes, lateral-movement path hops, periodic C2 beaconing cadence, and rare parent-child process edges.
+3. **Pure-Rust BYO `POST /v1/systemone` Wire Client:** Targets **strictly non-autoregressive System-1 models only** (`noul`, `choice`, `score`, `box` per configured endpoint capability profile — zero chat/completions LLMs in Stage 1, zero bundled Python runtimes). Condensed subgraph windows honor the target BYO endpoint's validated ceiling (`<=4,000` tokens fail-closed for `SemIf-OpenJev`, `<=6,000` for `Kev-4B/9B`, `<=48,000` for `Kev-27B`/`Jev`).
+4. **Verdict & Policy Routing:**
+   - `Benign` (calibrated confidence): logged/archived, no escalation.
+   - `ImmediateContainment`: permitted only within active `SecurityProfile` (`Strict`/`Balanced`/`Flexible`) when calibrated confidence meets threshold, blast radius is low, and `ProtectedAssets` + `KillSwitch` pass; defaults to `Human-Approved` when Stage 1 weights are uncalibrated.
+   - `EscalateStage2`: atomically persists incident + subgraph snapshot to `redb` outbox and notifies Stage 2 + Stage 3.
 
-### 5.3 Stage 2 — Deep Investigation, Sandbox & Shared RSS Chatboard
-- **Hermes ACP Supervisor (`ikshaka-investigate`):**
-  - Spawns `hermes acp` (`NousResearch/hermes-agent v0.23.6`) over stdio JSON-RPC via `agent-client-protocol 5.6.1` inside an isolated `Python 3.14` `uv` + OS sandbox (`bubblewrap` / rootless Docker with `docker_egress.py` / Windows AppContainer).
-  - **Immutable Perimeter:** Mounts `~/.hermes/skills/`, `config.yaml`, and MCP registry **read-only**, directly neutralizing Hermes's `skills.guard_agent_created=False` default and `skills_guard.py` write-API gap.
-  - **Capabilities:** Correlates DuckDB/LanceDB historical telemetry, issues read-only Velociraptor VQL forensic queries, validates containment playbooks, and uses a policy-proxied headless browser/HTTP fetcher (domain allowlist, private-RFC1918 SSRF block, full request/response audit log).
-  - **Hard Approval Gate:** Intercepts every ACP `request_permission` (`allow_once`, `allow_session`, `deny`) and `rmcp 3.12.1` tool/MCP/skill install request. No new tool, MCP server, skill, or high-impact containment runs until a Stage 3 human signs an `ApprovalTicket`.
+### 5.3 Stage 2 — 3-Transport BYO Hermes, Governance Core & Shared RSS Chatboard
+- **Pluggable Runtime & 3-Transport `AgentTransport` (`ikshaka-investigate`, `ikshaka-sandbox`):**
+  - Hermes owns its agent runtime and capabilities (zero bundled `.venv-hermes` or code forks); Ikshaka owns the security boundary, authorization, governance, and embedded Rust **`ikshaka-mcp`** gateway across three plug-and-play connection modes:
+    1. **Local Binary/Process:** Spawned inside `ikshaka-sandbox` (Linux `bubblewrap`/namespaces, macOS Seatbelt, Windows AppContainer/Job Objects) with read-only `~/.hermes/` & sibling mounts, isolated credentials, stripped `HERMES_YOLO_MODE`, and controlled egress proxy.
+    2. **Containerised (Docker/Podman):** Hardened OCI isolation (non-root UID, `--cap-drop=ALL`, `no-new-privileges`, cgroup CPU/RAM/PID limits, explicit read-only vs. scratch volume mounts, and isolated network policy).
+    3. **Remote (SSH and Authenticated mTLS ACP):** Connects over SSH tunnel or mTLS ACP using short-lived scoped credentials, per-session isolation, and Ikshaka's capability/`ikshaka-mcp` gateway. *Architecture invariant: Ikshaka enforces session/tool governance at the gateway and explicitly does NOT claim to sandbox the remote host OS itself.*
+  - **Future Runtime Extensibility:** `AgentTransport` + `DeepAgentSession` traits keep `ikshaka-policy` and `ikshaka-extensions` independent of Hermes specifics so alternative ACP/MCP agents can be plugged in later without redesigning the security core.
+- **Dynamic Tool, MCP & Skill Lifecycle (`ikshaka-extensions`):**
+  - Supports full lifecycle outside the Ikshaka core: **Discovery → Preview → Off-sandbox `O_NOFOLLOW` Quarantine → Security Inspection → Dependency & Lockfile Validation → Permission Review → Risk-Based Human Approval → Isolated Version-Pinned Installation → Hash-Chained Audit Log → One-Command Rollback**.
+- **Risk-Based Authorization & Security Profiles (`Strict`, `Balanced`, `Flexible`):**
+  - Harmless read-only enrichment runs autonomously within policy caps; sensitive writes, containment, remediation, external data transmission, tool/MCP/skill installs, and permission escalation require explicit authorization bound to `(operation, arguments_digest, target, session_id)`, with live revocation, session termination, and `KillSwitch` overriding Hermes's internal mechanisms.
 - **Shared Stage 1–2 Threat-Intel RSS Chatboard (`ikshaka-chatboard`):**
-  - `feed-rs 3.1.0` polls configured RSS 2.0 / Atom / JSON feeds (CISA KEV, NVD, vendor advisories, internal MISP/RSS mirrors) on a bounded schedule (or local mirror in air-gapped On-Prem).
-  - Extracts structured IoCs (CVEs, hashes, domains, IPs, YARA/Sigma references) into SQLite FTS5 and publishes `ChatboardPost` entries.
-  - **Bidirectional Agent Learning Loop:** Stage 1 subscribes to hot IoC updates to refresh deterministic matchers and graph weights; Stage 2 (Hermes) reads relevant Chatboard threads as investigation context and posts verified attack hypotheses/findings back to the Chatboard, where Stage 3 humans can inspect, pin, or inject analyst guidance.
+  - `feed-rs 3.1.0` polls CISA KEV, NVD, MISP, and local/air-gapped RSS/Atom feeds, extracting IoCs into SQLite FTS5 with immutable provenance tags (`rss`, `stage1`, `stage2`, `human`). Stage 1 refreshes hot watchlists while Stage 2 correlates advisories and posts hypotheses back for Stage 3 review.
 
-### 5.4 Stage 3 — Human Oversight, Native OpenUI & Multimodal Interface
-- **Strict Native Stack (`ikshaka-ui-core`, `ikshaka-gui`, `ikshaka-tui`):** Zero Electron, zero webview, zero HTML/CSS.
-  - **OpenUI Lang Runtime:** `openui-lang 0.1.1` parses streaming OpenUI declarations from Hermes against Ikshaka's security `LibrarySpec` and routes every `Effect::Fetch` / `Mutation` / `@Run` / `@OpenUrl` through `ikshaka-policy`.
-  - **Native Desktop GUI (`iced 0.14.0`):** Uses `iced::application`, explicit `canvas`/`image`/`svg`/`markdown`/`tokio` features, `iced::widget::canvas::Canvas` for interactive pan/zoom/inspect `EntityGraph` rendering, `ashpd 0.14.3` + `reis 0.7.1` for Linux XDG Portal file/screencast/input-capture integration, and `quinn 0.11.12` QUIC mTLS (`try_with_platform_verifier`) for remote `ikshakad` attach.
-  - **Native Terminal UI (`ratatui 0.30.2`):** Uses `ratatui::widgets::canvas::Canvas` (Braille/Octant/HalfBlock vector graphs) and `ratatui-image 12.0.0` (`default-features = false`, Kitty/Sixel/iTerm2/halfblock graphics) for full SSH-compatible visual oversight.
-- **Multimodal Human Inputs:**
-  - **Text:** Analyst prompts, Chatboard annotations, natural-language graph queries.
-  - **Images (`image 0.25.10`):** Screenshots, alert captures, diagram uploads — validates magic bytes, strips/records EXIF metadata safely, stores content-addressed blob, forwards thumbnails to UI + vision-capable Stage 2 / Jev endpoints (when policy permits).
-  - **Video (`gstreamer 0.25.4` + `gstreamer-video` + `gstreamer-app`):** Screen recordings or security camera clips — decodes into bounded keyframe strips + metadata timeline stored in `ArtifactVault`, enabling frame-by-frame TUI/GUI preview and Stage 2 multimodal inspection without loading multi-GB raw video into memory.
-  - **Arbitrary Files (PCAP, ELF/PE binaries, archives, logs):** Magic-byte type detection, SHA-256 hashing, bounded hex/strings/entropy inspection, and read-only sandbox mount reference passed to Hermes for forensic analysis (never auto-executed).
-- **Dynamic Graph Generation:** Both human queries and Hermes OpenUI `EntityGraph(...)` outputs drive real-time `petgraph` subgraph layouts rendered natively in `iced::widget::canvas` and `ratatui::widgets::canvas` with node inspection and one-click containment/escalation actions.
-- **Instant Human Kill-Switch & Override:** Always-bound global shortcut (`Ctrl+Shift+K`) and top-bar emergency button flip an `AtomicBool` + broadcast `HaltSignal`, immediately aborting pending Stage 1/2 containment, revoking active ACP permission grants, halting Hermes turns, and locking the system into `HumanReviewOnly` until explicitly cleared by the operator.
+### 5.4 Stage 3 — CLI, Ratatui TUI, Modular OpenUI Pipeline & Multimodal Inputs
+- **2-Binary Operator Surface (`ikshaka` binary = `ikshaka-cli` + `ikshaka-openui` + `ikshaka-tui`):**
+  - Conventional CLI commands (`ikshaka status`, `ikshaka triage list`, `ikshaka approve`, `ikshaka diag export`, `ikshaka kill`) bypass OpenUI completely for scriptable SOC automation.
+  - Interactive TUI connects to `ikshakad` over `0600` UDS or `quinn 0.11.12` QUIC mTLS and runs the modular terminal OpenUI pipeline:
+    `OpenUI definitions → Parser (openui-lang 0.1.1) → Intermediate Representation (IR) → Component Registry (13 components) → Ratatui Renderer (ratatui 0.30.2 + crossterm 0.29.0) → Native TUI`.
+  - **Dynamic Graph Rendering:** `EntityGraph` renders `petgraph` subgraphs (`<=250` nodes) via built-in `ratatui::widgets::canvas::Canvas` (Braille/Octant vector graphs over SSH) with interactive node inspection and action triggers.
+- **Multimodal Human Inputs (`MediaAnalyzer` + `ArtifactVault`):**
+  - **Text & Arbitrary Files (PCAP, ELF/PE, archives, logs):** Magic-byte inspection, SHA-256 hashing, bounded hex/strings/entropy analysis, and read-only `0400` vault staging passed to Hermes (never executed).
+  - **Images (`image 0.25.10`):** Safe decoding, EXIF stripping/recording, rendered natively in terminal via `ratatui-image 12.0.0` (`default-features = false`, Kitty/Sixel/iTerm2/halfblock).
+  - **Video:** Extracted into bounded keyframe strips via a **sandboxed external `ffmpeg`/`ffprobe` subprocess** if installed on `PATH` (or optional off-by-default `video-gstreamer` feature), gracefully falling back to SHA-256 + container metadata if no decoder is present — keeping `ikshakad` and default `ikshaka` free of mandatory C multimedia libraries.
+- **Instant Human Override & `KillSwitch`:** Always-bound `Ctrl+Shift+K` (Kitty protocol `CSI 107;6u` + SSH/legacy-PTY `F12` / `Ctrl+X Ctrl+K`) flips lock-free `AtomicBool`, cancels active BYO Hermes sessions, revokes scoped tickets, triggers compensating cancellations, and locks the system into `HumanReviewOnly`.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor Human as Stage 3 Operator (iced / ratatui)
-    participant Policy as ikshaka-policy (ApprovalGate + KillSwitch)
-    participant Triage as Stage 1 (petgraph + Kev / SemIf / Jev)
-    participant Chat as Shared RSS Chatboard
-    participant Inv as Stage 2 (Hermes ACP Sandbox)
+    actor Human as Stage 3 Operator (ikshaka CLI / Ratatui + OpenUI)
+    participant Policy as ikshaka-policy + Sandbox + Extensions
+    participant Triage as Stage 1 (petgraph + BYO /v1/systemone)
+    participant Chat as Shared RSS Chatboard (feed-rs)
+    participant Inv as Stage 2 (BYO Hermes Local/Container/Remote ACP)
 
     Chat-->>Triage: Hot IoC / CVE feed update
     Triage->>Triage: Cluster anomalous subgraph (petgraph)
-    Triage->>Triage: POST /v1/systemone (<=4k SemIf, <=6k Kev<=9B, or <=48k Kev-27B/Jev)
+    Triage->>Triage: POST /v1/systemone to BYO System-1 endpoint
     Triage->>Chat: Post Stage 1 triage summary
     Triage->>Inv: Durable redb escalation + subgraph snapshot
-    Inv->>Chat: Read recent RSS + Stage 1 context
-    Inv->>Human: Stream OpenUI Lang investigation view
-    Inv->>Policy: request_permission(install MCP / active containment)
-    Policy->>Human: Present signed ApprovalPrompt (diff, source, hash)
+    Inv->>Chat: Read recent RSS + Stage 1 context via ikshaka-mcp
+    Inv->>Human: Stream OpenUI -> Parser -> IR -> Ratatui view
+    Inv->>Policy: Request extension install or sensitive action
+    Policy->>Policy: Quarantine, SHA-256 & risk-profile check
+    Policy->>Human: Present Rust-grounded ApprovalPrompt (op, args, target)
     alt Human Approves
-        Human-->>Policy: Sign ApprovalTicket (AllowOnce / Scoped)
-        Policy-->>Inv: Grant scoped execution
-    else Human Triggers Kill-Switch (Ctrl+Shift+K)
+        Human-->>Policy: Sign scoped ApprovalTicket
+        Policy-->>Inv: Execute isolated extension / containment
+    else Human Triggers Kill-Switch (Ctrl+Shift+K / F12)
         Human->>Policy: Assert AtomicBool KillSwitch
         Policy-->>Triage: Pause autonomous containment
-        Policy-->>Inv: Abort Hermes turn & revoke ACP grants
+        Policy-->>Inv: Terminate session & revoke scoped tickets
     end
 ```
 
 ### 5.5 In-App Diagnostics & Issue Reporting Pipeline (Offline Bundle + Pre-Filled GitHub Issue URL)
 
-1. **Strict Zero-API / Zero-Token Boundary:** Ikshaka never calls `api.github.com` and never stores, reads, or embeds GitHub tokens (`keyring`, config, env, or binary). Issue reporting is strictly an offline local export plus an operator-confirmed pre-filled GitHub Issue URL.
+1. **Strict Zero-API / Zero-Token Boundary:** Ikshaka never calls `api.github.com` and never stores, reads, or embeds GitHub tokens (`keyring`, config, env, or binary).
 2. **Archive Format & Schema (`ikshaka-diag-<timestamp>.tar.gz` or `.zip`):**
    - `manifest.json`: `app_version`, `os_arch`, `deployment_profile`, `stage1_backend`, `verbose_logs_included` (`bool`, default `false`), `redaction_counts`, `truncated` (`bool`), `total_bytes`, `sha256_entries`.
-   - `system_summary.json`: sanitized OS/hardware/profile/connector health summary (zero secrets, PII, or internal hostnames).
-   - `verbose_logs.jsonl` *(included **only** when the user opts in per report; defaults `false` and is never persisted globally)*: scrubbed `tracing` JSON lines from the bounded in-memory ring buffer.
-3. **Dual-Pass Scrubbing & Blob Exclusion (`DiagnosticScrubber` in `ikshaka-policy`):** Reuses §3/`threat-model.md` §6.1 prefix + delimiter-aware Shannon entropy scrubber (stripping `sk-`, `ghp_`, `gho_`, `ghs_`, `glpat-`, `AIza`, `pypi-`, `npm_`, `AKIA`, `ASIA`, `xoxb-`, `eyJ`, `Bearer `, `Basic `, `user:pass@`, PEM keys, `KEV_API_KEY`, `SEMIF_API_KEY`, `TYPESAFE_API_KEY`) and pseudonymizes/strips internal RFC1918/ULA IPs, internal hostnames/FQDNs, and usernames/SIDs. Unconditionally excludes `ArtifactVault` blobs, `raw_ref` payloads, PCAPs, binaries, media, and raw `process_ctx.cmdline`.
-4. **Explicit Size Caps & Archive Hygiene:** Enforces strict caps of **`<= 2 MiB` (`2,097,152` B) uncompressed** and **`<= 512 KiB` (`524,288` B) compressed** (`flate2 1.1.11` + `tar 0.4.46`, or `zip 9.9.0` with `default-features = false, features = ["deflate-flate2"]`). If logs exceed either cap, oldest `verbose_logs.jsonl` lines are dropped first and `manifest.json` sets `truncated: true` with an explicit truncation marker. Entries use flat normalized relative paths (`0644`, no `..`, no symlinks) written locally with `O_NOFOLLOW` / `0600` permissions.
-5. **Mandatory Preview & Pre-Filled GitHub Issue URL:** Before writing to disk (`ashpd` FileChooser or CLI `ikshaka diag export --out`) or triggering `@OpenUrl`, `ikshaka-ui-core` renders `DiagnosticPreview` (file list, byte sizes, `redaction_counts`, full scrubbed log lines, exact target URL). The URL is built via `url 2.5.9` as `https://github.com/aka-0x4C3DD/ikshaka/issues/new?template=bug_report.yml&title=...&app_version=...&os_arch=...&deployment_profile=...&stage1_backend=...&summary=...&bundle_manifest=...` (**`<= 2,000` bytes**, zero verbose log lines or raw telemetry in query params). In `OnPremAirGapped` or SSH TUI sessions, Ikshaka suppresses browser launch and displays the copyable full URL alongside the exported local bundle path.
+   - `system_summary.json`: sanitized OS/hardware/profile/connector health summary.
+   - `verbose_logs.jsonl` *(included **only** when opted in per report; defaults `false` and never persisted globally)*: scrubbed `tracing` JSON lines from the bounded in-memory ring buffer.
+3. **Dual-Pass Scrubbing & Blob Exclusion (`DiagnosticScrubber`):** Prefix + delimiter-aware Shannon entropy scrubber + RFC1918/ULA/FQDN/username pseudonymizer; unconditionally excludes `ArtifactVault` blobs, `raw_ref` payloads, and raw `process_ctx.cmdline`.
+4. **Explicit Size Caps & Symlink-Safe Export:** **`<= 2 MiB` uncompressed / `<= 512 KiB` compressed** (dropping oldest log lines first with `truncated: true`), flat `0644` archive paths, written via `O_NOFOLLOW` / `0600` (works offline via `ikshaka diag export --out` even when `ikshakad` is down).
+5. **Mandatory Preview & Pre-Filled GitHub Issue URL (`<= 2,000` bytes):** `ikshaka-openui` / `ikshaka-tui` renders `DiagnosticPreview` before any file write or `@OpenUrl` (`https://github.com/aka-0x4C3DD/ikshaka/issues/new?template=bug_report.yml&...`). TUI/SSH and `OnPremAirGapped` modes suppress browser launch and display the copyable URL + local archive path.
 
 ---
 
-## 6. On-Prem vs. Hybrid Deployment Topologies & Hardware Sizing
+## 6. Deployment Profiles, On-Prem vs. Hybrid Topologies & Hardware Sizing
 
-### 6.1 Topology Comparison
+### 6.1 Five Supported Deployment Profiles (`2` Binaries, `3` Linux Packages)
 
-| Dimension | Topology A: Air-Gapped On-Prem | Topology B: Hybrid Edge + Cloud |
+| Deployment Profile | Packages / Binaries Installed | How It Connects & Operates |
 |---|---|---|
-| **Telemetry & Raw Data Residency** | 100% local (`ikshakad`, DuckDB, SQLite, Blob Vault inside enclave) | Raw telemetry & blobs stay on-prem; only PII-scrubbed (`redaction_state = pii_scrubbed`) summary windows leave |
-| **Stage 1 System 1 Model** | Local `jaredpalmer/kev` (`.venv-kev`, `Python >=3.12,<3.14` GPU sidecar on `127.0.0.1:8009`) or `TheoLeeCJ/SemIf-OpenJev` HTTP/UDS adapter (`.venv-semif`, `Python 3.10–3.13` on `127.0.0.1:8010` / `0600` UDS, CPU GGUF `llamacpp` / Apple `mlx` / CUDA `shared` & `27B-exl3`, air-gap `--model <local-tokenizer-dir>` + `HF_HUB_OFFLINE=1`) | Local `Kev-4B` or `SemIf-OpenJev` fast path with optional cascade to TypeSafe `Jev` (`$0.042/1M` in, `64k` context, `box` image support) |
-| **Stage 2 Hermes LLM Backend** | Local OpenAI-compatible inference server (`vLLM` / `llama.cpp` inside LAN) | Frontier cloud reasoning API (with domain allowlist & scrubbed prompts) or local fallback on WAN loss |
-| **RSS Threat-Intel Chatboard** | Internal MISP / offline mirrored Atom/RSS bundle | Live CISA KEV / NVD / vendor RSS + internal feeds via egress proxy |
-| **Degraded / Offline Mode** | Native steady-state; zero external dependency | Automatically falls back to local `petgraph` rules + local `Kev` or `SemIf-OpenJev` (if provisioned) + local audit queue |
+| **1. Production SOC Server** | `ikshaka-daemon` (`ikshakad`, CLI optional) | Headless backend on dedicated Linux server; zero GUI/X11/Wayland/GStreamer deps; controlled via `/v1/system` UDS/mTLS API. |
+| **2. Remote SSH Administration** | `ikshaka-daemon` + `ikshaka-cli` (`ikshaka` meta-package) | Admin SSHes onto the SOC box and runs CLI automation or `ikshaka` Ratatui/OpenUI TUI over local `0600` UDS. |
+| **3. Analyst Workstation** | `ikshaka-daemon` + `ikshaka-cli` (`ikshaka` meta-package) | Full local daemon + terminal OpenUI/Ratatui workbench (Kitty/Sixel/halfblock image preview + local `ikshaka-sandbox`). |
+| **4. Remote Analyst Console** | `ikshaka-cli` (`ikshaka` only) | Lightweight client binary connecting over authenticated `quinn` QUIC mTLS to a remote `ikshakad` cluster. |
+| **5. Air-Gapped vs. Hybrid Enclave** | Topology A (`OnPremAirGapped`) or B (`HybridEdgeCloud`) | Applied to Profiles 1–4 via policy: On-Prem blocks internet egress (local BYO System-1 + local LLM + local RSS mirror); Hybrid allows PII-scrubbed egress to cloud Jev / LLMs / live feeds. |
 
 ```mermaid
 flowchart TB
     subgraph OnPrem["Topology A: Air-Gapped On-Prem Enclave"]
-        S_A["Velociraptor / Suricata / Zeek / OTLP"] --> D_A["ikshakad (Rust Core + Storage)"]
-        D_A --> K_A["Local Kev (.venv-kev) / SemIf-OpenJev (.venv-semif, --model local + HF_HUB_OFFLINE=1)"]
-        D_A --> H_A["Sandboxed Hermes ACP (Python 3.14)"]
-        H_A --> L_A["Local LLM (vLLM / llama.cpp)"]
+        S_A["Sensors: Velociraptor / Suricata / Zeek / OTLP / TOML"] --> D_A["ikshakad (Headless Rust Daemon)"]
+        D_A -->|"POST /v1/systemone"| K_A["BYO Local System-1 (Kev / SemIf-OpenJev --offline)"]
+        D_A <-->|"Local Sandbox / Container ACP"| H_A["BYO Hermes Agent + Local LLM (vLLM/llama.cpp)"]
         M_A["Internal RSS / MISP Mirror"] --> D_A
-        UI_A["Stage 3 GUI/TUI (QUIC mTLS)"] <--> D_A
+        UI_A["ikshaka CLI + Ratatui/OpenUI TUI (0600 UDS / QUIC mTLS)"] <--> D_A
     end
 
     subgraph Hybrid["Topology B: Hybrid Edge + Cloud"]
         S_B["On-Prem Sensors"] --> D_B["ikshakad + PII Redaction Gate"]
-        D_B -->|Local Fast Path| K_B["Optional Local Kev-4B / SemIf-OpenJev"]
-        D_B -->|Scrubbed Window Only| J_B["TypeSafe Jev Cloud (/v1/systemone)"]
-        D_B --> H_B["Sandboxed Hermes ACP (On-Prem)"]
-        H_B -->|Allowlisted Egress Proxy| C_B["Cloud Reasoning LLM + Live RSS"]
-        UI_B["Stage 3 GUI/TUI (QUIC mTLS)"] <--> D_B
+        D_B -->|"Local Fast Path"| K_B["Optional Local BYO Kev / SemIf-OpenJev"]
+        D_B -->|"Scrubbed Window Only"| J_B["BYO Cloud Jev (api.typesafe.ai/v1/systemone)"]
+        D_B <-->|"Sandbox / Container / Remote ACP"| H_B["BYO Hermes Agent"]
+        H_B -->|"Allowlisted Egress Proxy"| C_B["Cloud Reasoning LLM + Live RSS"]
+        UI_B["ikshaka CLI + Ratatui/OpenUI TUI (QUIC mTLS)"] <--> D_B
     end
 ```
 
-### 6.2 Concrete Hardware Sizing Matrix
+### 6.2 Hardware Sizing Reference (Operator-Managed BYO Models)
 
-| Profile | Target Workload | CPU / RAM | Storage | GPU / Accelerator (Stage 1 + Local Stage 2) |
-|---|---|---|---|---|
-| **Dev / Edge Lab** | Single host + lab PCAPs (`<=1k` events/sec) | 8 vCPU, 32 GB RAM | 256 GB NVMe | CPU-only GGUF (`SemIf` `Qwen3.5-4B-Q4_K_M` `~3.01 GB` or `MiniCPM5-2B-Q4_K_M` `~1.56 GB`), Apple Silicon 24–32 GB MLX (`SemIf` `~8.6–12.3 GB` / `Kev-4B` `11.9 GB`), or 16–24 GB VRAM (`Kev-4B` = `14.3 GB` CUDA) |
-| **Mid-Size SOC** | 50–250 endpoints (`5k–20k` events/sec) | 16 vCPU, 64 GB RAM | 1–2 TB NVMe SSD | 24–48 GB VRAM (`SemIf` `Qwen3.8-27B-exl3` `<=22.5 GB` VRAM, `SemIf` `Qwen3.5-4B` `shared` `10.81 GiB` VRAM, or `Kev-9B` ~`22 GB` resident on L40S) + separate node/GPU if local Stage 2 LLM |
-| **Production High-Volume SOC** | 500–5,000+ endpoints (`50k+` events/sec) | 32–64 vCPU, 128+ GB RAM | 4+ TB NVMe RAID (DuckDB/Parquet + Blob Vault) | `>=80 GB` H100/H200 (`Kev-27B` = `65.5 GB` resident, `87.1 GB` peak @ 64k on H200) or multi-node `SemIf`/`Kev` pools |
+*Note: Hardware below reflects the operator's external BYO Stage 1 / Stage 2 model deployment; `ikshakad` + `ikshaka` themselves require minimal CPU/RAM.*
+
+| Profile | Target Telemetry Rate | Ikshaka Host (`ikshakad`) | External BYO Stage 1 / Stage 2 Sizing |
+|---|---|---|---|
+| **Dev / Edge Lab** | Single host + lab PCAPs (`<=1k` EPS) | 2–4 vCPU, 2–4 GB RAM | Operator CPU-only `SemIf` GGUF (`~1.5–3 GB`), Apple M-series MLX (`~9–12 GB`), or 16–24 GB GPU (`Kev-4B`), plus local/cloud Hermes |
+| **Mid-Size SOC** | 50–250 endpoints (`5k–20k` EPS) | 8–16 vCPU, 16–32 GB RAM, NVMe | 24–48 GB GPU for external `SemIf` `27B-exl3` / `Kev-9B` + separate LLM host or cloud API |
+| **Production High-Volume SOC** | 500–5,000+ endpoints (`50k+` EPS) | 16–32+ vCPU, 64+ GB RAM, NVMe RAID + BYO Parquet/ClickHouse sink | `>=80 GB` H100/H200 for `Kev-27B` or pooled `/v1/systemone` + dedicated Stage 2 cluster |

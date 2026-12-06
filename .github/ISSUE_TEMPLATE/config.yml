@@ -5,7 +5,7 @@ contact_links:
     about: "Do NOT open a public issue for exploitable security bugs, sandbox/auth bypasses, or leaked credentials. Report privately via GitHub Security Advisories."
   - name: "Contributor Guide & Onboarding"
     url: "https://github.com/aka-0x4C3DD/ikshaka/blob/main/CONTRIBUTING.md"
-    about: "Read planning-only repository status, Rust/Python sidecar prerequisites, CI tiers, and R3 offline diagnostics rules."
+    about: "Read planning-only repository status, 2-binary BYO architecture, 3 SOC CI tiers, and R3 offline diagnostics rules."
   - name: "Architecture, Feasibility & Planning Discussions"
     url: "https://github.com/aka-0x4C3DD/ikshaka/discussions"
     about: "Ask questions or discuss Stage 1/2/3 architecture and roadmap planning before opening an issue."

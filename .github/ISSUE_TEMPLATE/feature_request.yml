@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        > Before proposing a feature, check `docs/IMPLEMENTATION_PLAN.md` and `docs/feasibility/grill-me-analysis.md`. Ikshaka is currently in the planning-only phase (`M1–M5`; zero runtime code until Phase 0).
+        > Before proposing a feature, check `docs/IMPLEMENTATION_PLAN.md` and `docs/feasibility/grill-me-analysis.md`. Ikshaka is currently in the planning-only phase (`M1–M6`; zero runtime code until Phase 0).
 
   - type: dropdown
     id: area
@@ -14,12 +14,12 @@ body:
       label: "Subsystem / Area"
       description: "Select the primary area affected by this proposal."
       options:
-        - "Ingestion (ikshaka-ingest)"
-        - "Stage 1 Triage (Kev / SemIf-OpenJev / Jev)"
-        - "Stage 2 Investigation (Hermes ACP / Chatboard)"
-        - "Stage 3 Native UI (iced / ratatui / OpenUI)"
-        - "Security / Policy / R3 Diagnostics"
-        - "CI/CD / OBS Packaging"
+        - "Ingestion (ikshaka-ingest / TOML mappers)"
+        - "Stage 1 Triage (BYO /v1/systemone: Kev / SemIf-OpenJev / Jev)"
+        - "Stage 2 Investigation (BYO Hermes 3-Transport / Extensions / Chatboard)"
+        - "Stage 3 Terminal Console (ikshaka CLI / Ratatui / OpenUI)"
+        - "Security / Profiles / Sandbox / R3 Diagnostics"
+        - "CI/CD / Split OBS Packaging"
         - "Planning / Documentation"
     validations:
       required: true
@@ -44,6 +44,6 @@ body:
     id: security_testing_impact
     attributes:
       label: "Security (STRIDE) & Zero-Mock CI Tier Impact"
-      description: "Note trust-boundary impact (`docs/security/threat-model.md`) and which real-world CI tier (`Tier 1–4` in `docs/testing/real-world-testing-strategy.md`) verifies it without mocks or `#[ignore]`."
+      description: "Note trust-boundary impact (`docs/security/threat-model.md`) and which real-world CI tier (`Tier 1–3` in `docs/testing/real-world-testing-strategy.md`) verifies it without mocks or `#[ignore]`."
     validations:
       required: false
