@@ -1,34 +1,22 @@
 # Maintainer: Ikshaka Maintainers <maintainers@ikshaka.invalid>
-pkgname=ikshaka
+pkgbase=ikshaka
+pkgname=('ikshaka-daemon' 'ikshaka-cli' 'ikshaka')
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="3-stage security monitoring, fast triage, and human-governed response system"
 arch=('x86_64' 'aarch64')
 url="https://github.com/aka-0x4C3DD/ikshaka"
 license=('MIT' 'Apache-2.0')
-depends=(
-  'dbus'
-  'fontconfig'
-  'freetype2'
-  'gst-plugins-base-libs'
-  'gstreamer'
-  'libglvnd'
-  'libxkbcommon'
-  'openssl'
-  'vulkan-icd-loader'
-  'wayland'
-)
 makedepends=(
   'cargo>=1.100'
   'cmake'
   'pkgconf'
   'protobuf'
   'rust>=1.100'
-  'wayland-protocols'
   'zstd'
 )
 source=(
-  "${pkgname}-${pkgver}.tar.zst"
+  "${pkgbase}-${pkgver}.tar.zst"
   "vendor.tar.zst"
 )
 sha256sums=(
@@ -37,7 +25,7 @@ sha256sums=(
 )
 
 prepare() {
-  cd "${srcdir}/${pkgname}-${pkgver}" || return 1
+  cd "${srcdir}/${pkgbase}-${pkgver}" || return 1
   mkdir -p .cargo
   cat > .cargo/config.toml <<EOF
 [source.crates-io]
@@ -49,14 +37,30 @@ EOF
 }
 
 build() {
-  cd "${srcdir}/${pkgname}-${pkgver}" || return 1
+  cd "${srcdir}/${pkgbase}-${pkgver}" || return 1
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo build --frozen --offline --release --bins
+  cargo build --frozen --offline --release --bin ikshakad --bin ikshaka
 }
 
-package() {
-  cd "${srcdir}/${pkgname}-${pkgver}" || return 1
+package_ikshaka-daemon() {
+  pkgdesc="Headless Rust backend daemon for Ikshaka security operations"
+  depends=('gcc-libs' 'glibc' 'openssl')
+  cd "${srcdir}/${pkgbase}-${pkgver}" || return 1
   install -Dm0755 "target/release/ikshakad" "${pkgdir}/usr/bin/ikshakad"
+}
+
+package_ikshaka-cli() {
+  pkgdesc="CLI and native Ratatui OpenUI terminal console for Ikshaka"
+  depends=('gcc-libs' 'glibc' 'openssl')
+  cd "${srcdir}/${pkgbase}-${pkgver}" || return 1
   install -Dm0755 "target/release/ikshaka" "${pkgdir}/usr/bin/ikshaka"
+}
+
+package_ikshaka() {
+  pkgdesc="Meta-package installing ikshaka-daemon and ikshaka-cli"
+  depends=(
+    "ikshaka-daemon=${pkgver}-${pkgrel}"
+    "ikshaka-cli=${pkgver}-${pkgrel}"
+  )
 }

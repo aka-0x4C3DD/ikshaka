@@ -39,14 +39,14 @@
 
   <!-- Left Emblem Read-Only Pill (9999px pill geometry) -->
   <rect x="66" y="256" width="192" height="32" rx="16" fill="#13233A" stroke="#2F81F7" stroke-width="1" />
-  <text x="162" y="276" text-anchor="middle" class="mono" font-size="11.5" fill="#58A6FF">Rust Core · Native UI</text>
+  <text x="162" y="276" text-anchor="middle" class="mono" font-size="11.5" fill="#58A6FF">Rust Core · CLI + TUI</text>
 
   <!-- Top Read-Only Status Pills -->
   <rect x="312" y="40" width="236" height="26" rx="13" fill="#1F242C" stroke="#30363D" stroke-width="1" />
   <text x="430" y="57" text-anchor="middle" class="mono" font-size="11" fill="#8B949E">○ PLANNING &amp; ARCHITECTURE</text>
 
   <rect x="560" y="40" width="236" height="26" rx="13" fill="#13233A" stroke="#2F81F7" stroke-width="1" />
-  <text x="678" y="57" text-anchor="middle" class="mono" font-size="11" fill="#58A6FF">✓ ZERO ELECTRON / WEBVIEW</text>
+  <text x="678" y="57" text-anchor="middle" class="mono" font-size="11" fill="#58A6FF">✓ HEADLESS + NATIVE TUI</text>
 
   <rect x="808" y="40" width="188" height="26" rx="13" fill="#1F242C" stroke="#30363D" stroke-width="1" />
   <text x="902" y="57" text-anchor="middle" class="mono" font-size="11" fill="#E6EDF3">ON-PREM &amp; HYBRID</text>
@@ -72,7 +72,7 @@
   <rect x="562" y="188" width="100" height="22" rx="11" fill="#0D1117" stroke="#D29922" stroke-width="1" />
   <text x="612" y="203" text-anchor="middle" class="mono" font-size="11" fill="#D29922">▲ STAGE 1</text>
   <text x="562" y="230" class="sans" font-size="13.5" font-weight="700" fill="#E6EDF3">Fast Triage</text>
-  <text x="562" y="250" class="sans" font-size="11" fill="#8B949E">petgraph + Kev / SemIf / Jev</text>
+  <text x="562" y="250" class="sans" font-size="11" fill="#8B949E">petgraph + BYO /v1/systemone</text>
 
   <!-- Connector 2 -> 3 -->
   <line x1="768" y1="220" x2="778" y2="220" stroke="#58A6FF" stroke-width="2" />
@@ -83,7 +83,7 @@
   <rect x="798" y="188" width="100" height="22" rx="11" fill="#0D1117" stroke="#DB6D28" stroke-width="1" />
   <text x="848" y="203" text-anchor="middle" class="mono" font-size="11" fill="#DB6D28">◆ STAGE 2</text>
   <text x="798" y="230" class="sans" font-size="13.5" font-weight="700" fill="#E6EDF3">Deep Investigation</text>
-  <text x="798" y="250" class="sans" font-size="11" fill="#8B949E">Hermes ACP + RSS Chatboard</text>
+  <text x="798" y="250" class="sans" font-size="11" fill="#8B949E">BYO Hermes ACP + RSS Chatboard</text>
 
   <!-- Connector 3 -> 4 -->
   <line x1="1004" y1="220" x2="1014" y2="220" stroke="#58A6FF" stroke-width="2" />
@@ -94,9 +94,9 @@
   <rect x="1034" y="188" width="100" height="22" rx="11" fill="#0D1117" stroke="#F85149" stroke-width="1" />
   <text x="1084" y="203" text-anchor="middle" class="mono" font-size="11" fill="#F85149">■ STAGE 3</text>
   <text x="1034" y="230" class="sans" font-size="13.5" font-weight="700" fill="#E6EDF3">Human Oversight</text>
-  <text x="1034" y="250" class="sans" font-size="11" fill="#8B949E">iced · ratatui · OpenUI · KillSwitch</text>
+  <text x="1034" y="250" class="sans" font-size="11" fill="#8B949E">ratatui · OpenUI · KillSwitch</text>
 
   <!-- Bottom Metadata Bar (8px inner strip) -->
   <rect x="312" y="282" width="926" height="38" rx="8" fill="#0D1117" stroke="#30363D" stroke-width="1" />
-  <text x="775" y="305" text-anchor="middle" class="mono" font-size="12" fill="#8B949E">14 Planned Rust Crates  |  Mandatory Human Approval Gates  |  Ctrl+Shift+K Kill-Switch  |  Tiers 1–4 Real-World CI</text>
+  <text x="775" y="305" text-anchor="middle" class="mono" font-size="12" fill="#8B949E">15 Planned Rust Crates  |  2 Binaries (ikshakad + ikshaka)  |  100% BYO AI &amp; Sensors  |  Tiers 1–3 Real-World CI</text>
 </svg>

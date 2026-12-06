@@ -14,23 +14,29 @@ Build-Depends:
  cmake,
  pkg-config,
  protobuf-compiler,
- libssl-dev,
- libdbus-1-dev,
- libwayland-dev,
- wayland-protocols,
- libxkbcommon-dev,
- libfontconfig1-dev,
- libfreetype-dev,
- libgl-dev,
- libvulkan-dev,
- libgstreamer1.0-dev,
- libgstreamer-plugins-base1.0-dev
+ libssl-dev
+
+Package: ikshaka-daemon
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: Headless Rust backend daemon for Ikshaka security operations
+ Ikshaka daemon (ikshakad) provides telemetry ingestion, sliding-window graph
+ clustering, BYO System-1 / Hermes ACP governance, policy enforcement, and lean
+ local storage with zero desktop GUI or graphics dependencies.
+
+Package: ikshaka-cli
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: CLI and native Ratatui OpenUI terminal console for Ikshaka
+ Unified CLI automation and interactive Ratatui TUI binary (ikshaka) featuring
+ native terminal OpenUI rendering over local Unix sockets or remote QUIC mTLS.
 
 Package: ikshaka
 Architecture: any
-Depends: ${shlibs:Depends}, ${misc:Depends}
-Description: 3-stage security monitoring, fast triage, and response system
- Ikshaka unifies endpoint and network telemetry into a 3-stage pipeline
- featuring a hexagonal Rust core, Stage 1 graph + System 1 triage, Stage 2
- sandboxed Hermes investigation with shared RSS threat-intel chatboard,
- and Stage 3 native Rust GUI (iced) and TUI (ratatui) oversight.
+Depends:
+ ikshaka-daemon (= ${binary:Version}),
+ ikshaka-cli (= ${binary:Version}),
+ ${misc:Depends}
+Description: 3-stage security monitoring, fast triage, and response meta-package
+ Convenience meta-package installing both the headless ikshaka-daemon backend
+ and the ikshaka-cli terminal interface without desktop GUI dependencies.

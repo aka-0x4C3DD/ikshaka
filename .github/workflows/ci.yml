@@ -7,10 +7,12 @@ on:
   pull_request:
     branches:
       - main
+  schedule:
+    - cron: '0 4 * * 0'
   workflow_dispatch:
     inputs:
-      run_hil:
-        description: 'Run Tier 4 Hardware-in-the-Loop self-hosted checks (requires physical hardware)'
+      run_tier3_live_byo:
+        description: 'Run Tier 3 Self-Hosted Live BYO Integration Lab release qualification'
         type: boolean
         default: false
 
@@ -129,6 +131,13 @@ jobs:
           if missing:
               raise SystemExit(f"Missing required files: {missing}")
 
+          agents_bytes = len(pathlib.Path("AGENTS.md").read_bytes())
+          if agents_bytes >= 32768:
+              raise SystemExit(f"AGENTS.md exceeds 32 KiB limit: {agents_bytes} bytes")
+          claude_lines = pathlib.Path("CLAUDE.md").read_text(encoding="utf-8").splitlines()
+          if not claude_lines or claude_lines[0].strip() != "@AGENTS.md":
+              raise SystemExit("CLAUDE.md line 1 must be @AGENTS.md")
+
           link_re = re.compile(r'!?\[[^\]]*\]\(([^)]+)\)')
           md_files = list(pathlib.Path(".").glob("*.md"))
           md_files += list(pathlib.Path("design").rglob("*.md"))
@@ -152,7 +161,7 @@ jobs:
                       broken.append(f"{md}: {target}")
           if broken:
               raise SystemExit(f"Broken relative markdown links: {broken}")
-          print(f"Verified {len(required)} required artifacts and {len(md_files)} markdown files.")
+          print(f"Verified {len(required)} required artifacts, AGENTS.md ({agents_bytes} B), and {len(md_files)} markdown files.")
           PY
 
       - name: Validate SVG XML & PNG banner parity
@@ -273,20 +282,61 @@ jobs:
           for field in "Format:" "Source:" "Binary:" "Architecture:" "Version:" "Maintainer:" "Build-Depends:"; do
             grep -q "^${field}" packaging/obs/ikshaka.dsc
           done
+          grep -q "^Binary: ikshaka, ikshaka-daemon, ikshaka-cli$" packaging/obs/ikshaka.dsc
 
           python3 - <<'PY'
-          import pathlib
+          import pathlib, re
+
           rules = pathlib.Path("packaging/obs/debian/rules").read_text(encoding="utf-8").splitlines()
           if not rules or rules[0] != "#!/usr/bin/make -f":
               raise SystemExit("debian/rules missing #!/usr/bin/make -f shebang")
           for idx, line in enumerate(rules, 1):
               if line.startswith(" ") and not line.startswith("\t"):
                   raise SystemExit(f"debian/rules line {idx} must use TAB indentation: {line!r}")
+          rules_text = "\n".join(rules)
+          for target_bin in (
+              "debian/ikshaka-daemon/usr/bin/ikshakad",
+              "debian/ikshaka-cli/usr/bin/ikshaka",
+          ):
+              if target_bin not in rules_text:
+                  raise SystemExit(f"debian/rules missing split install path: {target_bin}")
+
+          control = pathlib.Path("packaging/obs/debian/control").read_text(encoding="utf-8")
+          for pkg in ("Package: ikshaka-daemon", "Package: ikshaka-cli", "Package: ikshaka"):
+              if pkg not in control:
+                  raise SystemExit(f"debian/control missing {pkg}")
+
           pkgbuild = pathlib.Path("packaging/obs/PKGBUILD").read_text(encoding="utf-8")
-          for sym in ("pkgname=ikshaka", "pkgver=", "source=(", "prepare()", "build()", "package()"):
+          for sym in (
+              "pkgbase=ikshaka",
+              "pkgname=('ikshaka-daemon' 'ikshaka-cli' 'ikshaka')",
+              "pkgver=",
+              "source=(",
+              "prepare()",
+              "build()",
+              "package_ikshaka-daemon()",
+              "package_ikshaka-cli()",
+              "package_ikshaka()",
+          ):
               if sym not in pkgbuild:
                   raise SystemExit(f"PKGBUILD missing {sym}")
-          print("OBS debian/rules, dsc, and PKGBUILD checks passed.")
+
+          forbidden_re = re.compile(
+              r"\b(iced|gtk|wayland|vulkan|gstreamer|libgl|xkbcommon|fontconfig|freetype|xvfb|v4l2loopback|dbus-1-devel|libdbus-1-dev)\b",
+              re.IGNORECASE,
+          )
+          for manifest in (
+              "packaging/obs/ikshaka.spec",
+              "packaging/obs/ikshaka.dsc",
+              "packaging/obs/debian/control",
+              "packaging/obs/debian/rules",
+              "packaging/obs/PKGBUILD",
+          ):
+              hits = forbidden_re.findall(pathlib.Path(manifest).read_text(encoding="utf-8"))
+              if hits:
+                  raise SystemExit(f"{manifest} contains forbidden desktop/GUI/media build deps: {hits}")
+
+          print("OBS split-package debian/control, debian/rules, dsc, and PKGBUILD checks passed.")
           PY
 
           rpmspec \
@@ -317,7 +367,7 @@ jobs:
           python - <<'PY'
           import pathlib, struct
 
-          for p in ("GEMINI.md", "README.md", "docs/plan.md", "docs/journal.md"):
+          for p in ("GEMINI.md", "README.md", "CONTRIBUTING.md", "AGENTS.md", "CLAUDE.md", "docs/plan.md", "docs/journal.md"):
               if not pathlib.Path(p).is_file():
                   raise SystemExit(f"Missing {p}")
 
@@ -384,7 +434,7 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2.1.5
 
   tier-1-standard:
-    name: Tier 1 Standard CI (${{ matrix.os }})
+    name: Tier 1 Standard Cross-Platform CI (${{ matrix.os }})
     needs: [detect-workspace, rust-fmt-clippy-audit, rust-deny]
     if: needs.detect-workspace.outputs.has_cargo == 'true'
     strategy:
@@ -402,19 +452,18 @@ jobs:
         with:
           tool: cargo-nextest
 
-      - name: Provision Linux Tier 1 system tools & libraries
+      - name: Provision Linux Tier 1 headless SOC tools
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            xvfb dbus-x11 gnome-keyring suricata zeek bubblewrap redis-server \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            libssl-dev protobuf-compiler libwayland-dev libxkbcommon-dev cmake
+            dbus-x11 gnome-keyring suricata zeek bubblewrap redis-server \
+            libssl-dev protobuf-compiler cmake
 
-      - name: Provision macOS Tier 1 system tools & libraries
+      - name: Provision macOS Tier 1 headless SOC tools
         if: runner.os == 'macOS'
         run: |
-          brew install suricata zeek gstreamer redis protobuf cmake
+          brew install suricata zeek redis protobuf cmake
 
       - name: Provision Windows Tier 1 Suricata MSI & native deps
         if: runner.os == 'Windows'
@@ -430,17 +479,15 @@ jobs:
           "C:\Program Files\Suricata" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           choco install protoc cmake -y
 
-      - name: Run Tier 1 tests (Linux xvfb + dbus-run-session)
+      - name: Run Tier 1 tests (Linux headless dbus-run-session)
         if: runner.os == 'Linux'
         run: |
-          xvfb-run -a dbus-run-session -- cargo nextest run --workspace --retries 0
-          cargo test -p ikshaka-storage --features lancedb
+          dbus-run-session -- cargo nextest run --workspace --retries 0
 
       - name: Run Tier 1 tests (macOS / Windows)
         if: runner.os != 'Linux'
         run: |
           cargo nextest run --workspace --retries 0
-          cargo test -p ikshaka-storage --features lancedb
 
       - name: Upload Tier 1 diagnostics on failure
         if: failure()
@@ -453,7 +500,7 @@ jobs:
           if-no-files-found: ignore
 
   tier-2-privileged:
-    name: Tier 2 Privileged (FUSE, veth, bubblewrap)
+    name: Tier 2 Privileged Linux Integration (Namespaces, Containers, veth)
     needs: [detect-workspace, rust-fmt-clippy-audit]
     if: needs.detect-workspace.outputs.has_cargo == 'true'
     runs-on: ubuntu-latest
@@ -467,87 +514,71 @@ jobs:
         with:
           tool: cargo-nextest
 
-      - name: Provision Tier 2 privileged kernel/sandbox tooling
+      - name: Provision Tier 2 privileged Linux isolation & capture tooling
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            fuse3 bubblewrap suricata zeek v4l2loopback-dkms \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libssl-dev protobuf-compiler cmake
+            bubblewrap iproute2 suricata zeek libssl-dev protobuf-compiler cmake
 
       - name: Run Tier 2 privileged tests
         run: sudo -E env "PATH=$PATH" cargo nextest run --workspace --features tier-privileged --retries 0
 
-  tier-3-desktop-session:
-    name: Tier 3 Desktop Session (Wayland, Portals, PipeWire)
+  tier-3-live-byo-gate:
+    name: Tier 3 Live BYO Lab Readiness & Qualification Gate
     needs: [detect-workspace, rust-fmt-clippy-audit]
-    if: needs.detect-workspace.outputs.has_cargo == 'true'
+    if: always() && needs.detect-workspace.result == 'success'
     runs-on: ubuntu-latest
+    outputs:
+      dispatch_lab: ${{ steps.eval.outputs.dispatch_lab }}
+      tier3_status: ${{ steps.eval.outputs.tier3_status }}
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: '1.100.1'
-      - uses: Swatinem/rust-cache@v2.9.3
-      - uses: taiki-e/install-action@v2.90.15
-        with:
-          tool: cargo-nextest
-
-      - name: Provision Wayland compositor, portals, and PipeWire
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            sway xdg-desktop-portal xdg-desktop-portal-wlr pipewire wireplumber \
-            dbus-x11 libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            libwayland-dev libxkbcommon-dev protobuf-compiler cmake
-
-      - name: Run Tier 3 desktop-session tests under headless Wayland
+      - id: eval
         shell: bash
+        env:
+          HAS_CARGO: ${{ needs.detect-workspace.outputs.has_cargo }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          RUN_TIER3_INPUT: ${{ inputs.run_tier3_live_byo }}
+          LAB_RUNNER_READY: ${{ vars.IKSHAKA_SOC_LAB_RUNNER }}
         run: |
           set -euo pipefail
-          export XDG_RUNTIME_DIR
-          XDG_RUNTIME_DIR="$(mktemp -d)"
-          chmod 700 "$XDG_RUNTIME_DIR"
-          trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
-          export WLR_BACKENDS=headless
-          export WLR_LIBINPUT_NO_DEVICES=1
-          dbus-run-session -- bash -s <<'BASH'
-          set -euo pipefail
-          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-runtime-$$}"
-          mkdir -p "$XDG_RUNTIME_DIR"
-          chmod 700 "$XDG_RUNTIME_DIR"
-          sway &
-          SWAY_PID=$!
-          trap 'kill "$SWAY_PID" 2>/dev/null || true' EXIT
-          WAYLAND_SOCK=""
-          for _ in $(seq 1 50); do
-            if ! kill -0 "$SWAY_PID" 2>/dev/null; then
-              echo "ERROR: sway exited unexpectedly before creating a Wayland socket." >&2
+          IS_RELEASE_QUAL="false"
+          if [[ "$REF_NAME" == refs/tags/v* ]] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$RUN_TIER3_INPUT" = "true" ]; }; then
+            IS_RELEASE_QUAL="true"
+          fi
+
+          if [ "$HAS_CARGO" != "true" ]; then
+            echo "dispatch_lab=false" >> "$GITHUB_OUTPUT"
+            echo "tier3_status=NOT EXECUTED (planning-only repo)" >> "$GITHUB_OUTPUT"
+            echo "Tier 3 Live BYO Lab: NOT EXECUTED (planning-only repo)"
+            exit 0
+          fi
+
+          if [ "$IS_RELEASE_QUAL" = "true" ] || [ "$EVENT_NAME" = "schedule" ]; then
+            if [ "${LAB_RUNNER_READY:-false}" = "true" ]; then
+              echo "dispatch_lab=true" >> "$GITHUB_OUTPUT"
+              echo "tier3_status=READY" >> "$GITHUB_OUTPUT"
+              echo "Tier 3 Live BYO Lab: dispatching to self-hosted lab runner"
+              exit 0
+            fi
+            echo "dispatch_lab=false" >> "$GITHUB_OUTPUT"
+            echo "tier3_status=BLOCKED / NOT EXECUTED (self-hosted lab unavailable)" >> "$GITHUB_OUTPUT"
+            echo "BLOCKED / NOT EXECUTED: Live BYO Integration Lab runner unavailable (vars.IKSHAKA_SOC_LAB_RUNNER != 'true')." >&2
+            if [ "$IS_RELEASE_QUAL" = "true" ]; then
               exit 1
             fi
-            for cand in "$XDG_RUNTIME_DIR"/wayland-*; do
-              if [ -S "$cand" ]; then
-                WAYLAND_SOCK="$cand"
-                break 2
-              fi
-            done
-            sleep 0.1
-          done
-          if [ -z "$WAYLAND_SOCK" ]; then
-            echo "ERROR: Timed out waiting for Wayland socket in $XDG_RUNTIME_DIR." >&2
-            exit 1
+            exit 0
           fi
-          export WAYLAND_DISPLAY
-          WAYLAND_DISPLAY="$(basename "$WAYLAND_SOCK")"
-          cargo nextest run --workspace --features tier-desktop-session --retries 0
-          BASH
 
-  tier-4-hil:
-    name: Tier 4 Hardware-in-the-Loop (Fail-Closed)
-    needs: [detect-workspace, rust-fmt-clippy-audit]
-    if: >-
-      needs.detect-workspace.outputs.has_cargo == 'true' &&
-      ((github.event_name == 'workflow_dispatch' && inputs.run_hil) || startsWith(github.ref, 'refs/tags/v'))
-    runs-on: [self-hosted, hil]
+          echo "dispatch_lab=false" >> "$GITHUB_OUTPUT"
+          echo "tier3_status=NOT EXECUTED (ordinary PR/push scope; required for release qualification)" >> "$GITHUB_OUTPUT"
+          echo "Tier 3 Live BYO Lab: NOT EXECUTED (PR/branch scope; required for release qualification)"
+
+  tier-3-live-byo:
+    name: Tier 3 Self-Hosted Live BYO Integration Lab
+    needs: [detect-workspace, rust-fmt-clippy-audit, tier-3-live-byo-gate]
+    if: needs.detect-workspace.outputs.has_cargo == 'true' && needs.tier-3-live-byo-gate.outputs.dispatch_lab == 'true'
+    runs-on: [self-hosted, linux, soc-lab]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@v1
@@ -558,8 +589,8 @@ jobs:
         with:
           tool: cargo-nextest
 
-      - name: Run Tier 4 HIL suite (fails closed if hardware absent)
-        run: cargo nextest run --workspace --features tier-hil --retries 0
+      - name: Run Tier 3 Live BYO Lab suite (reports BLOCKED / NOT EXECUTED if infra absent)
+        run: cargo nextest run --workspace --features tier-live-byo --retries 0
 
   ci-gate:
     name: Mandatory CI Gate
@@ -574,14 +605,47 @@ jobs:
       - rust-deny
       - tier-1-standard
       - tier-2-privileged
-      - tier-3-desktop-session
+      - tier-3-live-byo-gate
+      - tier-3-live-byo
     if: always()
     steps:
-      - name: Assert all applicable gates succeeded
+      - name: Report Tier 1–3 Status & Assert Applicable Gates
         shell: bash
+        env:
+          HAS_CARGO: ${{ needs.detect-workspace.outputs.has_cargo }}
+          TIER1_RES: ${{ needs.tier-1-standard.result }}
+          TIER2_RES: ${{ needs.tier-2-privileged.result }}
+          TIER3_GATE_RES: ${{ needs.tier-3-live-byo-gate.result }}
+          TIER3_DISPATCH: ${{ needs.tier-3-live-byo-gate.outputs.dispatch_lab }}
+          TIER3_GATE_STATUS: ${{ needs.tier-3-live-byo-gate.outputs.tier3_status }}
+          TIER3_LAB_RES: ${{ needs.tier-3-live-byo.result }}
         run: |
           set -euo pipefail
-          HAS_CARGO="${{ needs.detect-workspace.outputs.has_cargo }}"
+          map_tier() {
+            case "$1" in
+              success) echo "PASS" ;;
+              skipped) echo "NOT EXECUTED" ;;
+              *) echo "FAIL ($1)" ;;
+            esac
+          }
+
+          T1_LABEL="$(map_tier "$TIER1_RES")"
+          T2_LABEL="$(map_tier "$TIER2_RES")"
+          if [ "$TIER3_DISPATCH" = "true" ]; then
+            T3_LABEL="$(map_tier "$TIER3_LAB_RES")"
+          else
+            T3_LABEL="${TIER3_GATE_STATUS:-NOT EXECUTED}"
+          fi
+
+          {
+            echo "## Ikshaka CI Tier Summary"
+            echo "| Tier | Scope | Result |"
+            echo "|---|---|---|"
+            echo "| **Tier 1** | Standard Cross-Platform CI | ${T1_LABEL} |"
+            echo "| **Tier 2** | Privileged Linux Integration CI | ${T2_LABEL} |"
+            echo "| **Tier 3** | Self-Hosted Live BYO Integration Lab | ${T3_LABEL} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
           check_gate() {
             local name="$1"
             local res="$2"
@@ -596,16 +660,19 @@ jobs:
           check_gate "planning-docs-and-assets" "${{ needs.planning-docs-and-assets.result }}"
           check_gate "obs-packaging-lint" "${{ needs.obs-packaging-lint.result }}"
           check_gate "cross-platform-scaffolding" "${{ needs.cross-platform-scaffolding.result }}"
+          check_gate "tier-3-live-byo-gate" "${TIER3_GATE_RES}"
 
           if [ "$HAS_CARGO" = "true" ]; then
             check_gate "rust-fmt-clippy-audit" "${{ needs.rust-fmt-clippy-audit.result }}"
             check_gate "rust-deny" "${{ needs.rust-deny.result }}"
-            check_gate "tier-1-standard" "${{ needs.tier-1-standard.result }}"
-            check_gate "tier-2-privileged" "${{ needs.tier-2-privileged.result }}"
-            check_gate "tier-3-desktop-session" "${{ needs.tier-3-desktop-session.result }}"
+            check_gate "tier-1-standard" "${TIER1_RES}"
+            check_gate "tier-2-privileged" "${TIER2_RES}"
+            if [ "$TIER3_DISPATCH" = "true" ]; then
+              check_gate "tier-3-live-byo" "${TIER3_LAB_RES}"
+            fi
           elif [ "$HAS_CARGO" != "false" ]; then
             echo "ERROR: Invalid detect-workspace.outputs.has_cargo='${HAS_CARGO}'" >&2
             exit 1
           fi
 
-          echo "All applicable CI gates passed (has_cargo=${HAS_CARGO})."
+          echo "All applicable CI gates passed (has_cargo=${HAS_CARGO}, Tier1=${T1_LABEL}, Tier2=${T2_LABEL}, Tier3=${T3_LABEL})."

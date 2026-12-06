@@ -17,11 +17,11 @@ override_dh_auto_configure:
 	fi
 
 override_dh_auto_build:
-	cargo build --frozen --offline --release --bins
+	cargo build --frozen --offline --release --bin ikshakad --bin ikshaka
 
 override_dh_auto_install:
-	install -Dm0755 target/release/ikshakad debian/ikshaka/usr/bin/ikshakad
-	install -Dm0755 target/release/ikshaka debian/ikshaka/usr/bin/ikshaka
+	install -Dm0755 target/release/ikshakad debian/ikshaka-daemon/usr/bin/ikshakad
+	install -Dm0755 target/release/ikshaka debian/ikshaka-cli/usr/bin/ikshaka
 
 override_dh_auto_clean:
 	rm -rf "$(CARGO_HOME)" target
