@@ -49,7 +49,7 @@ Every named external component in Ikshaka is viable **only** under explicit arch
 
 ### 1.2 Jev AI (`docs.typesafe.ai/api`) & Kev (`jaredpalmer/kev`)
 - **Authoritative Sources:**
-  - TypeSafe Jev API: `https://docs.typesafe.ai/api` (`POST https://api.typesafe.ai/v1/systemone`, model `jev-latest` -> `jev-1.14.0`).
+  - TypeSafe Jev API: `https://docs.typesafe.ai/api` and `https://docs.typesafe.ai/models.md` (`POST https://api.typesafe.ai/v1/systemone`, model `jev-latest` -> `jev-1.14.0`).
   - Rust client crates: [`systemone 0.2.0`](https://github.com/lu-zero/systemone) (`MIT`, MSRV `1.88`) and [`typesafe-systemone 0.2.0`](https://github.com/2commits/typesafe-systemone) (`MIT OR Apache-2.0`, MSRV `1.85`).
   - Kev repository: [jaredpalmer/kev](https://github.com/jaredpalmer/kev) (`Apache-2.0`, release `kev-1.0`, pushed `2026-12-03T14:04:52Z`), files `pyproject.toml`, `kev/api.py`, `kev/serve.py`, `docs/model-cards/kev-*.md`.
 - **Verified Capabilities & Benchmarks:**

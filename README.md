@@ -5,7 +5,7 @@
 **Modular 3-stage security monitoring, fast triage, deep AI investigation, and human-governed response system built around a hexagonal Rust core and native Rust GUI/TUI.**
 
 > [!NOTE]
-> **Planning & Architecture Phase (`M1–M3`) — No Application Runtime Code Yet.**
+> **Planning & Architecture Phase (`M1–M4`) — No Application Runtime Code Yet.**
 > This repository currently holds the verified feasibility analysis, system architecture, STRIDE threat model, zero-mock testing strategy, native UI/UX design system, CI/CD workflows, and Open Build Service (OBS) packaging scaffolding. `Cargo.toml`, `crates/`, and `src/` are intentionally absent until Phase 0 implementation is authorized.
 
 ---
