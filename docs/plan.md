@@ -9,8 +9,8 @@
 
 | Milestone | Scope | Branch | Status | Notes |
 |---|---|---|---|---|
-| **M1** | Repo Bootstrap, Grill-Me Feasibility, 3-Stage Architecture, Implementation Plan, Native UI/UX Plan & Journal | `docs/architecture-plan` | **COMPLETE (M1 Deliverables Authored)** | Repo `aka-0x4C3DD/ikshaka` initialized (`main`), all M1 planning docs & `color.py` measurements completed; awaiting M1 verification & M2 start |
-| **M2** | STRIDE Threat Model, Autonomy/Approval Boundaries & Zero-Mock Real-World Testing Strategy | `docs/security-and-testing` | `PLANNED` | Depends on M1 |
+| **M1** | Repo Bootstrap, Grill-Me Feasibility, 3-Stage Architecture, Implementation Plan, Native UI/UX Plan & Journal | `docs/architecture-plan` | DONE (`docs/architecture-plan` @ `6ee8a8a`) | Repo `aka-0x4C3DD/ikshaka` initialized (`main`), all M1 planning docs & `color.py` measurements verified |
+| **M2** | STRIDE Threat Model, Autonomy/Approval Boundaries & Zero-Mock Real-World Testing Strategy | `docs/security-and-testing` | DONE (`docs/security-and-testing`) | Authoritative STRIDE threat model, 5-layer Hermes perimeter, 4-tier autonomy policy & zero-mock Tier 1–4 testing strategy |
 | **M3** | Banner SVG/PNG Assets, Showcase `README.md` (Mermaid), Cross-Platform GitHub Actions CI & OBS Packaging | `ci/readme-and-scaffolding` | `PLANNED` | Depends on M2 |
 | **M4** | Independent Rubric Evaluation, Whole-Project Audit, Remote CI Watch & Merge to `main` | `main` | `PLANNED` | Depends on M3 |
 
