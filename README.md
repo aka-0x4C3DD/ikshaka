@@ -6,7 +6,28 @@
 
 > [!NOTE]
 > **Planning & Architecture Phase (`M1–M4`) — No Application Runtime Code Yet.**
-> This repository currently holds the verified feasibility analysis, system architecture, STRIDE threat model, zero-mock testing strategy, native UI/UX design system, CI/CD workflows, and Open Build Service (OBS) packaging scaffolding. `Cargo.toml`, `crates/`, and `src/` are intentionally absent until Phase 0 implementation is authorized.
+> This repository currently holds the verified feasibility analysis, system architecture, STRIDE threat model, zero-mock testing strategy, native UI/UX design system, CI/CD workflows, contributor guides, and Open Build Service (OBS) packaging scaffolding. `Cargo.toml`, `crates/`, and `src/` are intentionally absent until Phase 0 implementation is authorized.
+
+---
+
+## Quick Start & Repository Status
+
+- **Current Phase:** Planning, architecture, contributor onboarding, and CI/OBS scaffolding (`M1–M4+`). Zero application runtime code (`Cargo.toml`, `crates/`, `src/`, `*.rs`) exists until Phase 0 begins in [`docs/plan.md`](docs/plan.md).
+- **Clone & Run Local Planning Checks:**
+
+  ```bash
+  git clone https://github.com/aka-0x4C3DD/ikshaka.git
+  cd ikshaka
+
+  # Verify planning-only boundary, SVG/PNG banner, and YAML/Markdown hygiene
+  test ! -f Cargo.toml && test ! -d crates && test ! -d src
+  xmllint --noout docs/assets/ikshaka-banner.svg packaging/obs/_service packaging/obs/_constraints
+  ```
+
+  See [`CONTRIBUTING.md`](CONTRIBUTING.md#5-local-verification-commands) for the full Markdown relative-link, `yamllint`, `actionlint`, Mermaid (`mmdc`), and OBS lint commands mirrored from [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+- **Future Runtime Prerequisites (Phase 0+):**
+  - **Rust workspace:** `rustc >= 1.100` (`1.100.1`), `rustup` `stable`, `cargo-nextest`, `cargo-deny 0.22.3`, and native OS libs (GStreamer, Wayland/xkbcommon, OpenSSL, Protobuf, Suricata `8.0.8`, Zeek `v9.0.2`/`v8.0.12`, Redis).
+  - **Isolated Python `uv` sidecars:** `.venv-kev` (`Python >=3.12,<3.14` on `:8009`), `.venv-semif` (`Python 3.10–3.13`, `torch==2.10.0`, `transformers==5.17.0` on `:8010` / `0600` UDS; `noul`/`choice<=16`, `<=4,000`-token fail-closed cap, air-gap `--model <local-tokenizer-dir>` + `HF_HUB_OFFLINE=1`), and `.venv-hermes` (`Python 3.14` `hermes acp` sandbox).
 
 ---
 
@@ -211,6 +232,8 @@ Linux distribution packages (RPM for openSUSE/Fedora/RHEL, DEB for Debian/Ubuntu
 
 | Document | Purpose |
 |---|---|
+| [Contributor Guide](CONTRIBUTING.md) | Human onboarding, sidecar/Rust prerequisites, zero-mock TDD rules, local verification, and security disclosure |
+| [Agent Instructions](AGENTS.md) / [Claude Entry](CLAUDE.md) | Cross-agent rules & Task Router (`< 32 KiB`, aligned with `GEMINI.md`; `CLAUDE.md` imports `@AGENTS.md`) |
 | [Feasibility & Grill-Me Analysis](docs/feasibility/grill-me-analysis.md) | Public-source verification, compatibility gaps, and risk analysis of all 8 external components |
 | [System Architecture](docs/architecture/system-architecture.md) | Hexagonal 14-crate DAG, 12 port contracts, `EventEnvelope` v1, 3-stage pipeline, diagnostics pipeline, and deployment sizing |
 | [Implementation Plan & Dependency Matrix](docs/IMPLEMENTATION_PLAN.md) | Verified Rust crate/Action/sidecar version pins, Phase 0–7 roadmap, and CI tier gates |
@@ -220,4 +243,23 @@ Linux distribution packages (RPM for openSUSE/Fedora/RHEL, DEB for Debian/Ubuntu
 | [Project Status Tracker](docs/plan.md) | Milestone (`M1–M4`) and Phase (`0–7`) completion status |
 | [Run Journal](docs/journal.md) | Chronological **Before / During / End** log of repository runs |
 | [OBS Packaging Guide](packaging/obs/README.md) | Open Build Service offline `cargo_vendor` workflow and multi-distro packaging setup |
+| [Issue & PR Templates](.github/ISSUE_TEMPLATE/bug_report.yml) / [PR Checklist](.github/PULL_REQUEST_TEMPLATE.md) | R3 pre-filled offline-diagnostics bug template (`template=bug_report.yml`) and PR compliance checklist |
 | [Project Rules](GEMINI.md) | Repository-wide engineering, zero-mock, CI tier, and Git workflow rules |
+
+---
+
+## Contributing
+
+Contributions to planning docs, architecture specs, UI/UX design tokens, CI/OBS scaffolding, and upcoming Phase 0–7 Rust crates are welcome under the rules in [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`GEMINI.md`](GEMINI.md):
+
+- **Human contributors:** Work from a topic branch targeting `main`, use Conventional Commits via heredoc (`git commit -F -`), keep zero runtime code while `Cargo.toml` is absent, follow strict zero-mock TDD + Real CI Tiers 1–4, and complete [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md).
+- **AI coding agents:** Start at [`AGENTS.md`](AGENTS.md) (or [`CLAUDE.md`](CLAUDE.md) for Claude Code via `@AGENTS.md`) and [`GEMINI.md`](GEMINI.md).
+- **Bug reports & R3 diagnostics:** Use [`.github/ISSUE_TEMPLATE/bug_report.yml`](.github/ISSUE_TEMPLATE/bug_report.yml) (pre-filled locally with `<= 2,000`-byte URLs; Ikshaka never calls `api.github.com` or stores GitHub tokens). Never post live secrets, PII, internal IPs, or unscrubbed logs; report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/aka-0x4C3DD/ikshaka/security/advisories/new).
+
+---
+
+## License
+
+Ikshaka is planned for dual licensing under **`MIT OR Apache-2.0`** (matching [`packaging/obs/ikshaka.spec`](packaging/obs/ikshaka.spec) and [`packaging/obs/PKGBUILD`](packaging/obs/PKGBUILD)). Root `LICENSE-MIT` and `LICENSE-APACHE` license text files will be added during Phase 0 workspace initialization.
+
+External runtime dependencies remain strictly process- and wire-isolated across IPC/HTTP/UDS boundaries (`Velociraptor` `AGPL-3.0`, `Suricata` `GPL-2.0`, `Zeek` `BSD-3-Clause`, `Kev` `Apache-2.0`, `SemIf-OpenJev` `MIT` code + `Apache-2.0` stock weights, `Hermes Agent` `MIT`).

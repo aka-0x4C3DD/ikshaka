@@ -49,9 +49,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends yamllint
 
-      - name: Run yamllint on workflows
+      - name: Run yamllint on workflows and issue templates
         run: |
-          yamllint -d "{extends: relaxed, rules: {line-length: disable}}" .github/workflows/
+          yamllint -d "{extends: relaxed, rules: {line-length: disable}}" .github/workflows/ .github/ISSUE_TEMPLATE/
 
       - name: Download, verify, and run actionlint v1.7.12
         shell: bash
@@ -105,6 +105,9 @@ jobs:
           required = [
               "GEMINI.md",
               "README.md",
+              "CONTRIBUTING.md",
+              "AGENTS.md",
+              "CLAUDE.md",
               "design/README.md",
               "docs/IMPLEMENTATION_PLAN.md",
               "docs/plan.md",
@@ -116,6 +119,11 @@ jobs:
               "docs/assets/ikshaka-banner.svg",
               "docs/assets/ikshaka-banner.png",
               "packaging/obs/README.md",
+              ".github/PULL_REQUEST_TEMPLATE.md",
+              ".github/ISSUE_TEMPLATE/config.yml",
+              ".github/ISSUE_TEMPLATE/bug_report.yml",
+              ".github/ISSUE_TEMPLATE/feature_request.yml",
+              ".github/ISSUE_TEMPLATE/documentation.yml",
           ]
           missing = [p for p in required if not pathlib.Path(p).is_file()]
           if missing:
@@ -126,6 +134,7 @@ jobs:
           md_files += list(pathlib.Path("design").rglob("*.md"))
           md_files += list(pathlib.Path("docs").rglob("*.md"))
           md_files += list(pathlib.Path("packaging").rglob("*.md"))
+          md_files += list(pathlib.Path(".github").rglob("*.md"))
 
           broken = []
           for md in md_files:
