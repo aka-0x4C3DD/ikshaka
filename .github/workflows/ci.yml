@@ -210,10 +210,9 @@ jobs:
           print(f"Extracted {total} mermaid diagrams ({readme_count} in README.md)")
           PY
 
-          npm install --prefix "$WORK_DIR" --no-save @mermaid-js/mermaid-cli@12.2.0 \
-            PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
           export PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
           export PUPPETEER_EXECUTABLE_PATH="$CHROME_BIN"
+          npm install --prefix "$WORK_DIR" --no-save @mermaid-js/mermaid-cli@12.2.0
 
           for mmd in "${WORK_DIR}"/*.mmd; do
             echo "Rendering ${mmd}..."
