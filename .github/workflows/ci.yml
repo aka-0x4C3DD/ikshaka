@@ -285,7 +285,7 @@ jobs:
             --define "cargo_install :" \
             --define "dist .fc41" \
             --parse packaging/obs/ikshaka.spec > /dev/null
-          rpmlint packaging/obs/ikshaka.spec || true
+          rpmlint packaging/obs/ikshaka.spec
 
   cross-platform-scaffolding:
     name: Cross-Platform Scaffolding (${{ matrix.os }})
@@ -466,7 +466,7 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libssl-dev protobuf-compiler cmake
 
       - name: Run Tier 2 privileged tests
-        run: sudo -E cargo nextest run --workspace --features tier-privileged --retries 0
+        run: sudo -E env "PATH=$PATH" cargo nextest run --workspace --features tier-privileged --retries 0
 
   tier-3-desktop-session:
     name: Tier 3 Desktop Session (Wayland, Portals, PipeWire)
@@ -503,9 +503,32 @@ jobs:
           export WLR_LIBINPUT_NO_DEVICES=1
           dbus-run-session -- bash -s <<'BASH'
           set -euo pipefail
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-runtime-$$}"
+          mkdir -p "$XDG_RUNTIME_DIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
           sway &
           SWAY_PID=$!
           trap 'kill "$SWAY_PID" 2>/dev/null || true' EXIT
+          WAYLAND_SOCK=""
+          for _ in $(seq 1 50); do
+            if ! kill -0 "$SWAY_PID" 2>/dev/null; then
+              echo "ERROR: sway exited unexpectedly before creating a Wayland socket." >&2
+              exit 1
+            fi
+            for cand in "$XDG_RUNTIME_DIR"/wayland-*; do
+              if [ -S "$cand" ]; then
+                WAYLAND_SOCK="$cand"
+                break 2
+              fi
+            done
+            sleep 0.1
+          done
+          if [ -z "$WAYLAND_SOCK" ]; then
+            echo "ERROR: Timed out waiting for Wayland socket in $XDG_RUNTIME_DIR." >&2
+            exit 1
+          fi
+          export WAYLAND_DISPLAY
+          WAYLAND_DISPLAY="$(basename "$WAYLAND_SOCK")"
           cargo nextest run --workspace --features tier-desktop-session --retries 0
           BASH
 
@@ -543,21 +566,37 @@ jobs:
       - tier-1-standard
       - tier-2-privileged
       - tier-3-desktop-session
-    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    if: always()
     steps:
-      - name: Assert unconditional gates succeeded
+      - name: Assert all applicable gates succeeded
         shell: bash
         run: |
           set -euo pipefail
-          for res in \
-            "${{ needs.detect-workspace.result }}" \
-            "${{ needs.workflow-and-yaml-lint.result }}" \
-            "${{ needs.planning-docs-and-assets.result }}" \
-            "${{ needs.obs-packaging-lint.result }}" \
-            "${{ needs.cross-platform-scaffolding.result }}"; do
+          HAS_CARGO="${{ needs.detect-workspace.outputs.has_cargo }}"
+          check_gate() {
+            local name="$1"
+            local res="$2"
             if [ "$res" != "success" ]; then
-              echo "ERROR: Required unconditional gate did not succeed (result=$res)" >&2
+              echo "ERROR: Required gate '${name}' did not succeed (result=${res})" >&2
               exit 1
             fi
-          done
-          echo "All applicable CI gates passed."
+          }
+
+          check_gate "detect-workspace" "${{ needs.detect-workspace.result }}"
+          check_gate "workflow-and-yaml-lint" "${{ needs.workflow-and-yaml-lint.result }}"
+          check_gate "planning-docs-and-assets" "${{ needs.planning-docs-and-assets.result }}"
+          check_gate "obs-packaging-lint" "${{ needs.obs-packaging-lint.result }}"
+          check_gate "cross-platform-scaffolding" "${{ needs.cross-platform-scaffolding.result }}"
+
+          if [ "$HAS_CARGO" = "true" ]; then
+            check_gate "rust-fmt-clippy-audit" "${{ needs.rust-fmt-clippy-audit.result }}"
+            check_gate "rust-deny" "${{ needs.rust-deny.result }}"
+            check_gate "tier-1-standard" "${{ needs.tier-1-standard.result }}"
+            check_gate "tier-2-privileged" "${{ needs.tier-2-privileged.result }}"
+            check_gate "tier-3-desktop-session" "${{ needs.tier-3-desktop-session.result }}"
+          elif [ "$HAS_CARGO" != "false" ]; then
+            echo "ERROR: Invalid detect-workspace.outputs.has_cargo='${HAS_CARGO}'" >&2
+            exit 1
+          fi
+
+          echo "All applicable CI gates passed (has_cargo=${HAS_CARGO})."
