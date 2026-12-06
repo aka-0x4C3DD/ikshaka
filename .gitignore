@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+
+# Agent metadata & local tooling state
+.agents/
+
+# Open Build Service local artifacts & vendored sources
+.osc/
+packaging/obs/vendor/
+
+# Editor, temporary & OS files
+*.swp
+*.tmp
+*.log
+.DS_Store
