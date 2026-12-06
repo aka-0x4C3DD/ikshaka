@@ -3,7 +3,7 @@
 Thank you for contributing to **Ikshaka**. Before opening a branch, issue, or pull request, please read this guide and [`GEMINI.md`](GEMINI.md).
 
 > [!IMPORTANT]
-> **Planning-Only Repository Status (`M1–M4+`) — Zero Application Runtime Code Yet.**
+> **Planning-Only Repository Status (`M1–M5`) — Zero Application Runtime Code Yet.**
 > Ikshaka is currently in its planning, architecture, threat-modeling, contributor-documentation, and CI/OBS scaffolding phase. `Cargo.toml`, `Cargo.lock`, `crates/`, `src/`, and `*.rs` files are **intentionally absent and enforced as forbidden by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)** until Phase 0 implementation is explicitly authorized in [`docs/plan.md`](docs/plan.md).
 
 ---
@@ -15,7 +15,7 @@ Thank you for contributing to **Ikshaka**. Before opening a branch, issue, or pu
 | [`README.md`](README.md) | Project overview, 3-stage architecture diagrams, deployment topologies, and quick start |
 | [`GEMINI.md`](GEMINI.md) | Authoritative repository rules (latest stable deps, zero mocks, `ponytail full`, CI tiers, Git workflow) |
 | [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md) | Master cross-agent instructions (`CLAUDE.md` imports `@AGENTS.md` on line 1) |
-| [`docs/plan.md`](docs/plan.md) | Live milestone (`M1–M4+`) and implementation phase (`0–7`) status tracker |
+| [`docs/plan.md`](docs/plan.md) | Live milestone (`M1–M5`) and implementation phase (`0–7`) status tracker |
 | [`docs/journal.md`](docs/journal.md) | Chronological **Before / During / End** run journal |
 | [`docs/feasibility/grill-me-analysis.md`](docs/feasibility/grill-me-analysis.md) | Primary-source verification of external sensors, AI sidecars (`Kev`, `SemIf-OpenJev`, `Jev`, `Hermes`), and Rust crates |
 | [`docs/architecture/system-architecture.md`](docs/architecture/system-architecture.md) | Hexagonal 14-crate DAG, 12 port contracts, `EventEnvelope` v1, Stage 1–3 pipeline, and R3 offline diagnostics |

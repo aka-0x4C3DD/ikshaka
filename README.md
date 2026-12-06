@@ -5,14 +5,14 @@
 **Modular 3-stage security monitoring, fast triage, deep AI investigation, and human-governed response system built around a hexagonal Rust core and native Rust GUI/TUI.**
 
 > [!NOTE]
-> **Planning & Architecture Phase (`M1–M4`) — No Application Runtime Code Yet.**
+> **Planning & Architecture Phase (`M1–M5`) — No Application Runtime Code Yet.**
 > This repository currently holds the verified feasibility analysis, system architecture, STRIDE threat model, zero-mock testing strategy, native UI/UX design system, CI/CD workflows, contributor guides, and Open Build Service (OBS) packaging scaffolding. `Cargo.toml`, `crates/`, and `src/` are intentionally absent until Phase 0 implementation is authorized.
 
 ---
 
 ## Quick Start & Repository Status
 
-- **Current Phase:** Planning, architecture, contributor onboarding, and CI/OBS scaffolding (`M1–M4+`). Zero application runtime code (`Cargo.toml`, `crates/`, `src/`, `*.rs`) exists until Phase 0 begins in [`docs/plan.md`](docs/plan.md).
+- **Current Phase:** Planning, architecture, contributor onboarding, and CI/OBS scaffolding (`M1–M5`). Zero application runtime code (`Cargo.toml`, `crates/`, `src/`, `*.rs`) exists until Phase 0 begins in [`docs/plan.md`](docs/plan.md).
 - **Clone & Run Local Planning Checks:**
 
   ```bash
@@ -240,7 +240,7 @@ Linux distribution packages (RPM for openSUSE/Fedora/RHEL, DEB for Debian/Ubuntu
 | [Security Threat Model & Autonomy Boundaries](docs/security/threat-model.md) | Assets `A1–A6`, trust boundaries `TB-1–TB-8`, STRIDE matrix (`7` domains), 5-layer Hermes perimeter, SSRF, PII & diagnostic scrubbing |
 | [Real-World Testing Strategy (Tiers 1–4)](docs/testing/real-world-testing-strategy.md) | Zero-mock test invariants, Linux/macOS/Windows asymmetries, and 11 real-world scenarios (`ING-01`–`DIAG-01`, `TIERS-3-4`) |
 | [Native Rust UI/UX Design System](design/README.md) | `iced`/`ratatui` Jobs Map, `color.py`-verified WCAG 2.2 AA tokens, 14 UI states, `LibrarySpec` mapping |
-| [Project Status Tracker](docs/plan.md) | Milestone (`M1–M4`) and Phase (`0–7`) completion status |
+| [Project Status Tracker](docs/plan.md) | Milestone (`M1–M5`) and Phase (`0–7`) completion status |
 | [Run Journal](docs/journal.md) | Chronological **Before / During / End** log of repository runs |
 | [OBS Packaging Guide](packaging/obs/README.md) | Open Build Service offline `cargo_vendor` workflow and multi-distro packaging setup |
 | [Issue & PR Templates](.github/ISSUE_TEMPLATE/bug_report.yml) / [PR Checklist](.github/PULL_REQUEST_TEMPLATE.md) | R3 pre-filled offline-diagnostics bug template (`template=bug_report.yml`) and PR compliance checklist |

@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        > **Planning-Only Notice (`M1–M4+`):** Ikshaka currently contains planning, architecture, threat-model, contributor, and CI/OBS scaffolding only (zero application runtime code until Phase 0).
+        > **Planning-Only Notice (`M1–M5`):** Ikshaka currently contains planning, architecture, threat-model, contributor, and CI/OBS scaffolding only (zero application runtime code until Phase 0).
         >
         > **Strict Security & Redaction Policy (R3):**
         > - Ikshaka **never** calls `api.github.com` and **never** stores or embeds GitHub tokens. Diagnostic bundles are exported locally only.

@@ -73,7 +73,7 @@ All versions below were verified directly via `cargo info` and `gh release view`
 
 ## 2. Phased Implementation Roadmap (Phase 0 – Phase 7)
 
-> **Current Status:** Planning-only milestone (`M1–M4`) is active. **Phase 0–7 implementation has NOT started** and remains gated on user approval after the planning package is complete.
+> **Current Status:** Planning-only milestones (`M1–M5`) are complete. **Phase 0–7 implementation has NOT started** and remains gated on user approval after the planning package is reviewed.
 
 | Phase | Target Crates / Deliverables | Key Engineering Activities | Real-World Exit Gate |
 |---|---|---|---|

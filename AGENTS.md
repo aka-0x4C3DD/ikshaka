@@ -75,6 +75,6 @@ At the start of every new task, match every applicable row below and open its fi
 
 ## 2.4 Status
 
-Planning, architecture, contributor docs, and CI/OBS scaffolding active (`M1–M4` / M5 planning; [`CLAUDE.md`](CLAUDE.md) loads this file via `@AGENTS.md`).
+Planning, architecture, contributor docs, and CI/OBS scaffolding active (`M1–M5` planning complete; [`CLAUDE.md`](CLAUDE.md) loads this file via `@AGENTS.md`).
 **Zero application runtime code** (`Cargo.toml`, `crates/`, `src/`, `*.rs` forbidden until Phase 0 is explicitly authorized; Phases `0–7` remain `DEFERRED / NOT STARTED`).
 Full milestone status and chronological run history: [`docs/plan.md`](docs/plan.md) · [`docs/journal.md`](docs/journal.md).
