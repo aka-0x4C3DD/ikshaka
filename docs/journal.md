@@ -15,3 +15,14 @@
   - Authored `docs/feasibility/grill-me-analysis.md`, `docs/architecture/system-architecture.md`, `docs/IMPLEMENTATION_PLAN.md`, `docs/plan.md`, `design/README.md` (with `ui-design/scripts/color.py` contrast & OKLCH measurements across Dark/Light/High-Contrast/TUI tokens), and `docs/journal.md`.
   - Verified zero application source code (`Cargo.toml`, `crates/`, `src/`, `*.rs`) exists anywhere in the repository and re-ran `color.py` against all `design/README.md` token pairs.
 - **End:** Planning-only Milestone M1 deliverables complete on branch `docs/architecture-plan` (branched from `main` `512d437`) and pushed to `origin` (`aka-0x4C3DD/ikshaka`). Zero runtime code written; M2 (`docs/security-and-testing`) is next.
+
+---
+
+## M1 Remediation Pass — Feasibility & Workspace Count Alignment (`2026-12-06`)
+
+- **Before:** Branch `docs/architecture-plan` (`f2bef39`) held all initial M1 planning files, but Challenger audit identified two factual discrepancies (`TypeSafe-Danger-Zone-Long-Context: true` documented as `64k` instead of `262k`, and a workspace library crate count typo vs. the 12-lib + 2-bin 14-crate workspace table) plus `Hermes Agent` `v0.23.6` vs. `main` version drift.
+- **During:**
+  - Verified `https://docs.typesafe.ai/models.md` (`64k` per-request / `32k` per-question default for Jev 1.14 / 1.13; `TypeSafe-Danger-Zone-Long-Context: true` raises both limits to `262k` tokens) and `NousResearch/hermes-agent` (`v0.23.6`: `skills-guard-v16`, `48` `terminal_backends/` modules; `main` `2026-12-06`: `skills-guard-v17`, `49` `terminal_backends/` modules; `skills.guard_agent_created=False` and `skills_guard.py` write-API blind spot in both).
+  - Updated `docs/feasibility/grill-me-analysis.md` (Jev long-context limits and Hermes `v0.23.6` vs. `main` notes) and `docs/architecture/system-architecture.md` (`12 library crates` and `2 binary targets` = `14` workspace crates total).
+  - Re-ran stale-count `grep`, Challenger §5 verification checks, zero-code checks, and `git status` before committing.
+- **End:** Remediation committed and pushed on `docs/architecture-plan` (`origin/docs/architecture-plan`), with zero application source code in the repository and all Challenger M1 findings resolved.

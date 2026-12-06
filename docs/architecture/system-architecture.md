@@ -70,7 +70,7 @@ flowchart LR
 
 ## 2. Planned Cargo Workspace & Acyclic Crate DAG
 
-The planned workspace comprises **13 library crates** and **2 binary targets** (`ikshakad` daemon + `ikshaka` CLI/TUI/GUI client). Dependencies form a strict directed acyclic graph (DAG):
+The planned workspace comprises **12 library crates** and **2 binary targets** (**14** workspace crates total: `ikshakad` daemon + `ikshaka` CLI/TUI/GUI client). Dependencies form a strict directed acyclic graph (DAG):
 
 | Crate / Binary | Role & Responsibility | Allowed Internal Dependencies | Primary External Crates (`2026-12-06` Pins) |
 |---|---|---|---|
