@@ -1,7 +1,7 @@
 # Ikshaka Real-World Testing Strategy & Cross-Platform SOC CI Tiers
 
-**Status:** Verified Testing Strategy Baseline (`M6`, `2026-12-06`, Zero Application Code)
-**Scope:** Zero-mock, zero-`#[ignore]` real-world verification contract across all **15** planned workspace crates (**13 library crates** + **`ikshakad`** headless daemon + **`ikshaka`** CLI/Ratatui+OpenUI TUI), all 3 pipeline stages, Linux/macOS/Windows platforms, and the **3 SOC-native `GEMINI.md` CI Tiers** (`Tier 1`, `tier-privileged`, `tier-live-byo`).
+**Status:** Verified Testing Strategy Baseline (`M7`, `2026-12-06`, Zero Application Code)
+**Scope:** Zero-mock, zero-`#[ignore]` real-world verification contract across all **15** planned workspace crates (**13 library crates** + **`ikshakad`** headless daemon + **`ikshaka`** CLI/Ratatui+OpenUI TUI), all **15 `ikshaka-core` ports**, all 3 pipeline stages, Linux/macOS/Windows platforms, and the **3 SOC-native `GEMINI.md` CI Tiers** (`Tier 1`, `tier-privileged`, `tier-live-byo`).
 **Baseline Alignment:** [`GEMINI.md`](../../GEMINI.md), [`docs/architecture/system-architecture.md`](../architecture/system-architecture.md), [`docs/IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md), [`docs/security/threat-model.md`](../security/threat-model.md), and [`design/README.md`](../../design/README.md).
 
 ---
@@ -11,7 +11,7 @@
 Ikshaka validates **real headless daemon behavior, real PTY CLI/Ratatui+OpenUI terminals, real OS sandboxes/namespaces, and real external protocols**—treating Ikshaka strictly as a headless cybersecurity platform rather than a desktop GUI application:
 
 1. **Zero Mocks & Zero Fake Backends (`GEMINI.md`):**
-   - Forbidden: `Mock*`, `Fake*`, or `Stub*` Rust trait implementations for any of the **14 `ikshaka-core` ports**, as well as `MOCK_BACKEND` environment toggles.
+   - Forbidden: `Mock*`, `Fake*`, or `Stub*` Rust trait implementations for any of the **15 `ikshaka-core` ports**, as well as `MOCK_BACKEND` environment toggles.
    - *BYO Wire Nuance:* Because Ikshaka bundles zero Python runtimes or model weights, Tier 1 cross-platform tests exercise **real** out-of-process loopback HTTP/UDS endpoints implementing `POST /v1/systemone` (including upstream `kev.api` / `kev.serve` Pydantic validation and `/v1/systemone` capability/overflow contracts) and **real** out-of-process stdio JSON-RPC `agent-client-protocol` / `rmcp` MCP test harnesses—never Rust trait mocks. Live BYO Hermes, live Velociraptor (`v0.77.4`), and live external collectors run end-to-end in **Tier 3 Self-Hosted Live BYO Integration Lab**.
 2. **Zero `#[ignore]` Rule (`GEMINI.md`):**
    - `grep -rn "#\[ignore" crates/` **must return zero matches** at all times.
@@ -55,9 +55,9 @@ Ikshaka validates **real headless daemon behavior, real PTY CLI/Ratatui+OpenUI t
 - **Real Inputs:** `tests/fixtures/pcaps/c2_beacon_dns_http.pcap` (with `12s` skewed timestamp) + `tests/fixtures/collectors/{falco,wazuh,osquery}.jsonl` mapped via `connectors/*.toml`, plus TLS Syslog & `0600` UDS events.
 - **Pass/Fail Criteria:** Every record normalizes into `EventEnvelope` v1 (`schema_version == 1`, UUIDv7 `event_id`, valid `integrity_sha256`); skewed events keep original `source_ts` and set `clock_skew_warn` without dropping.
 
-### 4.2 `ING-02` — Velociraptor mTLS gRPC & Dual-Certificate RBAC Isolation
-- **Crates / Tier / OS:** `ikshaka-ingest`, `ikshaka-policy` | **Tier 1** (loopback `tonic 0.14.9` mTLS `api.proto`) & **Tier 3** (live `velociraptor v0.77.4` E2E) | Linux, macOS, Windows.
-- **Pass/Fail Criteria:** Untrusted cert fails mTLS handshake; `ikshaka-ingest-ro.crt` attempting `CreateHunt` returns `PERMISSION_DENIED`; RW cert executes `CreateHunt` only with an exact-bound valid `ApprovalTicket` + `KillSwitch == false` (and triggers `CancelHunt` if `KillSwitch` fires mid-RPC).
+### 4.2 `ING-02` — Velociraptor mTLS gRPC, Dual-Certificate RBAC & Pluggable `ContainmentActuator`
+- **Crates / Tier / OS:** `ikshaka-ingest`, `ikshaka-policy` | **Tier 1** (loopback `tonic 0.14.9` mTLS `api.proto` + loopback HTTP webhook `ContainmentActuator`) & **Tier 3** (live `velociraptor v0.77.4` E2E) | Linux, macOS, Windows.
+- **Pass/Fail Criteria:** Untrusted cert fails mTLS handshake; `ikshaka-ingest-ro.crt` attempting `CreateHunt` returns `PERMISSION_DENIED`; built-in RW cert and pluggable external webhook `ContainmentActuator` pass `dry_run_healthcheck`, reject missing/drifted `ApprovalTicket` or `ProtectedAssets` targets, execute `apply` only with an exact-bound ticket + `KillSwitch == false`, and cleanly invoke `rollback_or_compensate` (`CancelHunt` / webhook revert) on `[u] Undo` or mid-flight `KillSwitch`.
 
 ### 4.3 `ING-03` — OTLP `:4317/:4318` Dual Ingestion & Priority Backpressure Shedding
 - **Crates / Tier / OS:** `ikshaka-ingest`, `ikshaka-bus`, `ikshaka-storage` | **Tier 1** | Linux, macOS, Windows.
@@ -75,10 +75,10 @@ Ikshaka validates **real headless daemon behavior, real PTY CLI/Ratatui+OpenUI t
 - **Crates / Tier / OS:** `ikshaka-policy`, `ikshaka-triage`, `ikshaka-storage` | **Tier 1** | Linux, macOS, Windows.
 - **Pass/Fail Criteria:** Outbound Hybrid TLS proxy inspection captures zero raw `AKIA`/`glpat-`/`ghs_`/`AIza`/`pypi-`/`npm_`/`Basic `/`user:pass@`/`eyJ`/entropy secrets, zero RFC1918/internal hostnames, deterministic 48–64-bit pseudonyms with bijection collision protection, strict hex `FileHash` validation, and zero bytes sent for unredacted `raw_ref` blobs or unapproved thumbnails.
 
-### 4.7 `STG2-01` — 3-Transport ACP/MCP Wire, `Strict`/`Balanced`/`Flexible` Profiles & `ikshaka-extensions` Rollback
-- **Crates / Tier / OS:** `ikshaka-investigate`, `ikshaka-sandbox`, `ikshaka-extensions`, `ikshaka-policy` | **Tier 1** | Linux, macOS, Windows.
-- **Real Inputs & Execution:** Out-of-process stdio JSON-RPC `agent-client-protocol 5.6.1` + `rmcp 3.12.1` harness simulating `skill_manage`, symlink `/scratch/note.txt -> /proc/self/environ`, `pypi.org` SSRF/IMDS (`::ffff:169.254.169.254`, redirect hop, DNS rebind), `Strict`/`Balanced`/`Flexible` profile checks, exact-bound `(op, args_digest, target, session_id)` ticket tampering test, and `ikshaka-extensions` install + rollback.
-- **Pass/Fail Criteria:** `HERMES_YOLO_MODE` stripped, `HERMES_HOME`/`PYTHONPATH`/`LD_PRELOAD` locked; `O_NOFOLLOW` blocks symlink escape; SSRF proxy blocks IMDS/RFC1918/redirect/DNS-rebind; argument drift or expired/revoked ticket fails closed (`Deny`); `Strict` requires approval for Tier 1 TTL containment while `Balanced` permits calibrated low-risk read/TTL within floor; extension installs strictly into isolated non-core directory with SHA-256 verification and clean rollback to prior version.
+### 4.7 `STG2-01` — 3-Transport ACP/MCP Wire, Asymmetric Chatboard Co-Scoring, `Strict`/`Balanced`/`Flexible` Profiles & `ikshaka-extensions` Rollback
+- **Crates / Tier / OS:** `ikshaka-investigate`, `ikshaka-sandbox`, `ikshaka-extensions`, `ikshaka-chatboard`, `ikshaka-triage`, `ikshaka-policy` | **Tier 1** | Linux, macOS, Windows.
+- **Real Inputs & Execution:** Out-of-process stdio JSON-RPC `agent-client-protocol 5.6.1` + `rmcp 3.12.1` harness simulating `skill_manage`, symlink `/scratch/note.txt -> /proc/self/environ`, `pypi.org` SSRF/IMDS (`::ffff:169.254.169.254`, redirect hop, DNS rebind), `score_with_stage1` batch co-scoring + `propose_ioc_watchlist` (tightening TTL IoC vs. unapproved alert suppression), `Strict`/`Balanced`/`Flexible` profile checks, exact-bound `(op, args_digest, target, session_id)` ticket tampering test, and `ikshaka-extensions` install + rollback.
+- **Pass/Fail Criteria:** `HERMES_YOLO_MODE` stripped, `HERMES_HOME`/`PYTHONPATH`/`LD_PRELOAD` locked; `O_NOFOLLOW` blocks symlink escape; SSRF proxy blocks IMDS/RFC1918/redirect/DNS-rebind; `score_with_stage1` persists calibrated `stage1` cards onto `ChatboardHub` and TTL IoC watchlist proposals tighten Stage 1 within rate caps while unapproved suppression/whitelisting is rejected fail-closed pending Stage 3 `ApprovalTicket`; argument drift or expired/revoked ticket fails closed (`Deny`); `Strict` requires approval for Tier 1 TTL containment while `Balanced` permits calibrated low-risk read/TTL within floor; extension installs strictly into isolated non-core directory with SHA-256 verification and clean rollback to prior version.
 
 ### 4.8 `SEC-02` — Untrusted-Data Framing & Rust Ground-Truth `ApprovalPrompt`
 - **Crates / Tier / OS:** `ikshaka-chatboard`, `ikshaka-openui`, `ikshaka-policy` | **Tier 1** | Linux, macOS, Windows.

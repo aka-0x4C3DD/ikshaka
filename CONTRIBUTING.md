@@ -3,7 +3,7 @@
 Thank you for contributing to **Ikshaka**. Before opening a branch, issue, or pull request, please read this guide and [`GEMINI.md`](GEMINI.md).
 
 > [!IMPORTANT]
-> **Planning-Only Repository Status (`M1–M6`) — Zero Application Runtime Code Yet.**
+> **Planning-Only Repository Status (`M1–M7`) — Zero Application Runtime Code Yet.**
 > Ikshaka is currently in its planning, architecture, threat-modeling, contributor-documentation, and CI/OBS scaffolding phase. `Cargo.toml`, `Cargo.lock`, `crates/`, `src/`, and `*.rs` files are **intentionally absent and enforced as forbidden by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)** until Phase 0 implementation is explicitly authorized in [`docs/plan.md`](docs/plan.md).
 
 ---
@@ -15,10 +15,10 @@ Thank you for contributing to **Ikshaka**. Before opening a branch, issue, or pu
 | [`README.md`](README.md) | Project overview, 2-binary architecture diagrams, 5 deployment profiles, and quick start |
 | [`GEMINI.md`](GEMINI.md) | Authoritative repository rules (latest stable deps, zero mocks, `ponytail full`, 3 SOC CI tiers, Git workflow) |
 | [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md) | Master cross-agent instructions (`CLAUDE.md` imports `@AGENTS.md` on line 1) |
-| [`docs/plan.md`](docs/plan.md) | Live milestone (`M1–M6`) and implementation phase (`0–7`) status tracker |
+| [`docs/plan.md`](docs/plan.md) | Live milestone (`M1–M7`) and implementation phase (`0–7`) status tracker |
 | [`docs/journal.md`](docs/journal.md) | Chronological **Before / During / End** run journal |
 | [`docs/feasibility/grill-me-analysis.md`](docs/feasibility/grill-me-analysis.md) | Primary-source verification of external sensors, BYO Stage 1/2 runtimes, and Rust crates |
-| [`docs/architecture/system-architecture.md`](docs/architecture/system-architecture.md) | Hexagonal 15-crate 2-binary DAG, 14 port contracts, `EventEnvelope` v1, 3-stage BYO pipeline, and R3 offline diagnostics |
+| [`docs/architecture/system-architecture.md`](docs/architecture/system-architecture.md) | Hexagonal 15-crate 2-binary DAG, 15 port contracts, `EventEnvelope` v1, 3-stage BYO pipeline, and R3 offline diagnostics |
 | [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) | Verified crate/Action pins, Phase 0–7 roadmap, and Tier 1–3 exit gates |
 | [`docs/security/threat-model.md`](docs/security/threat-model.md) | Assets `A1–A6`, trust boundaries `TB-1–TB-8`, STRIDE domains, 3-transport BYO Hermes perimeter, `ikshaka-extensions`, `Strict`/`Balanced`/`Flexible` profiles |
 | [`docs/testing/real-world-testing-strategy.md`](docs/testing/real-world-testing-strategy.md) | Zero-mock test invariants, `PASS`/`FAIL`/`BLOCKED`/`NOT EXECUTED` tier reporting, and real-world test catalog (`ING-01`–`TIER3-01`) |

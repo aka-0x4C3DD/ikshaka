@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        > Before proposing a feature, check `docs/IMPLEMENTATION_PLAN.md` and `docs/feasibility/grill-me-analysis.md`. Ikshaka is currently in the planning-only phase (`M1–M6`; zero runtime code until Phase 0).
+        > Before proposing a feature, check `docs/IMPLEMENTATION_PLAN.md` and `docs/feasibility/grill-me-analysis.md`. Ikshaka is currently in the planning-only phase (`M1–M7`; zero runtime code until Phase 0).
 
   - type: dropdown
     id: area

@@ -1,6 +1,6 @@
 # Ikshaka System Architecture
 
-**Status:** Verified Planning Baseline (`M6`, `2026-12-06`, Zero Application Code)
+**Status:** Verified Planning Baseline (`M7`, `2026-12-06`, Zero Application Code)
 **Architectural Style:** Hexagonal (Ports & Adapters) 2-Binary Pure-Rust Core with 100% BYO Telemetry, System-1 Inference & Agent Runtimes
 **Operator Surface:** Headless `ikshakad` daemon + `ikshaka` CLI & `ratatui 0.30.2` / `crossterm 0.29.0` TUI with modular OpenUI rendering (`OpenUI definitions → Parser → IR → Component Registry → Ratatui Renderer`) — **zero Iced, zero GTK, zero Electron, zero webview, zero HTML/CSS, zero desktop graphics dependencies**.
 
@@ -10,7 +10,7 @@
 
 Ikshaka separates domain truth, security governance, and auditing from volatile external sensors, AI runtimes, licenses, and model weights:
 
-1. **Pure Domain Core (`ikshaka-core`):** Contains canonical schemas (`EventEnvelope`, `EntityGraph`, `TriageVerdict`, `ApprovalTicket`, `SecurityProfile`, `ExtensionManifest`, `ChatboardPost`, `DiagnosticBundleRequest`, `DiagnosticManifest`, `DiagnosticSummary`), **14** port contracts, and state machines with zero network, filesystem, UI, or Python dependencies.
+1. **Pure Domain Core (`ikshaka-core`):** Contains canonical schemas (`EventEnvelope`, `EntityGraph`, `TriageVerdict`, `ApprovalTicket`, `SecurityProfile`, `ExtensionManifest`, `ChatboardPost`, `DiagnosticBundleRequest`, `DiagnosticManifest`, `DiagnosticSummary`), **15** port contracts, and state machines with zero network, filesystem, UI, or Python dependencies.
 2. **2-Binary Headless + Terminal Split:**
    - **`ikshakad` (`ikshaka-daemon`):** Headless Rust backend for security operations, ingestion, orchestration, storage, `/v1/system` APIs, IPC/QUIC, and policy enforcement. Zero GUI, desktop graphics, Wayland, X11, GTK, Iced, Vulkan, or rendering dependencies.
    - **`ikshaka` (`ikshaka-cli`):** Unified CLI + SSH-compatible `ratatui 0.30.2` / `crossterm 0.29.0` TUI binary. Conventional CLI commands (`status`, `diag export`, `kill`, `profile`, `approve`) operate independently of OpenUI, while interactive TUI embeds the native OpenUI pipeline (`OpenUI definitions → Parser (openui-lang 0.1.1) → Intermediate Representation (IR) → Component Registry → Ratatui Renderer → Native TUI`).
@@ -75,7 +75,7 @@ The planned Rust workspace comprises **13 library crates** and **2 binary target
 
 | Crate / Binary | Role & Responsibility | Allowed Internal Dependencies | Primary External Crates (`2026-12-06` Pins) |
 |---|---|---|---|
-| `ikshaka-core` | Pure domain schemas (`EventEnvelope`, `EntityRef`, `ApprovalTicket`, `SecurityProfile`, `ExtensionManifest`, `ChatboardPost`, `DiagnosticBundleRequest`, `DiagnosticManifest`, `DiagnosticSummary`), **14** port contracts, error taxonomy | *(none)* | `serde 1.0.229`, `serde_json 1.0.154`, `uuid 1.29.3`, `chrono 0.4.45`, `thiserror 2.0.21` |
+| `ikshaka-core` | Pure domain schemas (`EventEnvelope`, `EntityRef`, `ApprovalTicket`, `SecurityProfile`, `ExtensionManifest`, `ChatboardPost`, `DiagnosticBundleRequest`, `DiagnosticManifest`, `DiagnosticSummary`), **15** port contracts, error taxonomy | *(none)* | `serde 1.0.229`, `serde_json 1.0.154`, `uuid 1.29.3`, `chrono 0.4.45`, `thiserror 2.0.21` |
 | `ikshaka-bus` | Bounded multi-priority `tokio` channels, backpressure shedding, `redb` durable escalation/command outbox | `ikshaka-core` | `tokio 1.54.1`, `redb 5.0.1`, `bytes 1.12.2`, `tracing 0.1.44` |
 | `ikshaka-storage` | Lean default core: operational SQLite WAL + FTS5, `redb` offsets, `zstd`+`sha2` `ArtifactVault`, OS `keyring`, BYO external sink exporters (Parquet/OTLP/ClickHouse/S3); optional Cargo features `analytics-duckdb` (`duckdb`/`arrow`) & `vector-lancedb` (`lancedb`) | `ikshaka-core` | `rusqlite 0.43.0`, `redb 5.0.1`, `zstd 0.14.5`, `sha2 0.11.3`, `keyring 4.2.0`; optional: `duckdb 1.20001.0`, `arrow 60.2.0`, `lancedb 0.42.1` |
 | `ikshaka-policy` | `Strict` / `Balanced` / `Flexible` security profiles, risk-based `ApprovalGate` bound to `(operation, args_digest, target, session_id)` + revocation, instant `AtomicBool` `KillSwitch`, OpenUI `Effect` filter, SSRF/domain allowlist & PII scrubber, `DiagnosticScrubber`, `DiagnosticBundleBuilder` (`.tar.gz`/`.zip`, `<= 2 MiB`/`<= 512 KiB`), `<= 2,000`-byte pre-filled URL guard | `ikshaka-core`, `ikshaka-storage` | `tokio 1.54.1`, `zeroize 1.9.2`, `sha2 0.11.3`, `tracing 0.1.44`, `flate2 1.1.11`, `tar 0.4.46`, `zip 9.9.0` (`default-features = false, features = ["deflate-flate2"]`), `url 2.5.9` |
@@ -91,7 +91,7 @@ The planned Rust workspace comprises **13 library crates** and **2 binary target
 | `ikshaka-daemon` *(bin: `ikshakad`)* | Headless backend orchestrator: ingestion, Stage 1, Stage 2, Chatboard, Storage, Policy, Extensions, Sandbox, `/v1/system` control/status API (`axum`), `0600` UDS & `quinn` QUIC mTLS — **zero GUI, desktop graphics, Iced, GTK, Wayland, Vulkan, or TUI deps** | All backend library crates (`core`..`investigate` + `policy`/`sandbox`/`extensions`) | `tokio 1.54.1`, `quinn 0.11.12`, `rustls 0.23.48`, `axum 0.8.9`, `clap 4.6.10`, `tracing-subscriber 0.3.23` |
 | `ikshaka-cli` *(bin: `ikshaka`)* | Single operator binary: independent conventional CLI commands/automation (`status`, `diag export`, `kill`, `profile`, `approve`) + interactive `ratatui`/OpenUI TUI (`ikshaka-tui` + `ikshaka-openui`) attaching via local `0600` UDS or remote `quinn` QUIC mTLS | `ikshaka-core`, `ikshaka-policy`, `ikshaka-openui`, `ikshaka-tui` | `clap 4.6.10`, `quinn 0.11.12`, `rustls 0.23.48`, `tokio 1.54.1` |
 
-### Port Contracts Matrix (`14` Ports Defined in `ikshaka-core`)
+### Port Contracts Matrix (`15` Ports Defined in `ikshaka-core`)
 
 | Port Name | Primary Inputs | Primary Outputs | Invariants | Failure Mode & Handling |
 |---|---|---|---|---|
@@ -102,7 +102,8 @@ The planned Rust workspace comprises **13 library crates** and **2 binary target
 | `AgentTransport` | BYO runtime config (`LocalSandbox`, `HardenedContainer`, `RemoteSshMtls`) + session limits | Authenticated bidirectional stdio/stream channel + environment/mount attestation | Pluggable transport abstraction; enforces sandbox on Local/Container and strict gateway auth on Remote | Launch/auth/sandbox violation fails closed before any agent turn runs |
 | `DeepAgentSession` | Escalation bundle + RSS context + multimodal artifact refs + `ikshaka-mcp` tools | Streaming `AgentMessageChunk`, OpenUI declarations, tool calls, permission requests | Runtime-agnostic session trait (`hermes acp` initial implementation); zero fork/edit of user's Hermes code | Crash/timeout logs forensic checkpoint to SQLite + alerts Stage 3 |
 | `ExtensionManager` | Discovery manifest (MCP server, skill, tool package) + target risk tier | Quarantined artifact, inspection report, pinned version install, or rollback state | Isolated off-sandbox `O_NOFOLLOW` quarantine, hash/dependency validation, non-core install dir, human approval mandatory | Inspection/validation/approval failure purges quarantine cleanly and logs audit event |
-| `ChatboardHub` | Feed items (`feed-rs`), Stage 1 IoC notices, Stage 2 hypotheses, human notes | Deduplicated `ChatboardPost` stream + FTS5 search results | Immutable timestamped append log; provenance tag (`rss`, `stage1`, `stage2`, `human`) mandatory | Feed fetch error degrades individual feed status without halting collaboration |
+| `ContainmentActuator` | Policy-cleared containment intent (`target`, `ttl`, `rollback_token`, `actuator_kind`) | Structured execution receipt + persisted rollback metadata (`dry_run_healthcheck`, `apply`, `rollback_or_compensate`) | Built-in core (`Velociraptor` RW mTLS, `suricatasc`, host `nftables`/firewall) + pluggable external firewalls/EDRs/signed webhooks; zero bypass of `ApprovalGate`, `ProtectedAssets`, or `KillSwitch` | Failed `dry_run_healthcheck` or `KillSwitch` assertion aborts/compensates immediately via `rollback_or_compensate` |
+| `ChatboardHub` | Feed items (`feed-rs`), Stage 1 verdicts & co-score cards, Stage 2 hypotheses & IoC proposals, human notes | Deduplicated `ChatboardPost` stream + FTS5 search results + asymmetric watchlist updates | Immutable timestamped append log; provenance tag (`rss`, `stage1`, `stage2`, `human`) mandatory; tightening TTL IoCs auto-apply while suppression/whitelisting requires Stage 3 `ApprovalTicket` | Feed fetch error degrades individual feed status without halting collaboration; unapproved suppression fails closed |
 | `ApprovalGate` | `ApprovalRequest` + active `SecurityProfile` (`Strict`/`Balanced`/`Flexible`) | Signed `ApprovalTicket` bound to `(op, args_digest, target, session_id)` or `Revocation` | Risk-based evaluation; low-risk reads skip friction, sensitive writes/tools/egress enforce explicit policy; timeout = `Deny` | Timeout, mismatch, revocation, or `KillSwitch` strictly rejects execution |
 | `KillSwitch` | Human hotkey/CLI/UI trigger (`KillTriggerSource`) | Global `AtomicBool` flip + broadcast `HaltSignal` | Lock-free `SeqCst`/`Acquire` check before every containment/tool/extension dispatch | Cannot be cleared by Stage 1 or Stage 2; requires explicit human reset |
 | `OpenUiPipeline` | Streaming OpenUI Lang text + `ComponentRegistry` + live queries | Platform-neutral `OpenUiIr` node tree + `Effect` list for `Ratatui` renderer | Zero HTML/JS/desktop GUI; strictly modular so conventional CLI never initializes it | Malformed OpenUI chunk falls back to safe plain Markdown/JSON text view |
@@ -196,8 +197,11 @@ To keep default builds fast, dependency-light, and well within `8 GB` OBS build 
   - Supports full lifecycle outside the Ikshaka core: **Discovery → Preview → Off-sandbox `O_NOFOLLOW` Quarantine → Security Inspection → Dependency & Lockfile Validation → Permission Review → Risk-Based Human Approval → Isolated Version-Pinned Installation → Hash-Chained Audit Log → One-Command Rollback**.
 - **Risk-Based Authorization & Security Profiles (`Strict`, `Balanced`, `Flexible`):**
   - Harmless read-only enrichment runs autonomously within policy caps; sensitive writes, containment, remediation, external data transmission, tool/MCP/skill installs, and permission escalation require explicit authorization bound to `(operation, arguments_digest, target, session_id)`, with live revocation, session termination, and `KillSwitch` overriding Hermes's internal mechanisms.
-- **Shared Stage 1–2 Threat-Intel RSS Chatboard (`ikshaka-chatboard`):**
-  - `feed-rs 3.1.0` polls CISA KEV, NVD, MISP, and local/air-gapped RSS/Atom feeds, extracting IoCs into SQLite FTS5 with immutable provenance tags (`rss`, `stage1`, `stage2`, `human`). Stage 1 refreshes hot watchlists while Stage 2 correlates advisories and posts hypotheses back for Stage 3 review.
+- **Shared Stage 1–2 Threat-Intel RSS Chatboard & Asymmetric Learning Loop (`ikshaka-chatboard`):**
+  - `feed-rs 3.1.0` polls CISA KEV, NVD, MISP, and local/air-gapped RSS/Atom feeds, extracting IoCs into SQLite FTS5 with immutable provenance tags (`rss`, `stage1`, `stage2`, `human`).
+  - **Bidirectional Collaboration with Asymmetric Safety:** Stage 2 (BYO Hermes) can invoke **`score_with_stage1`** via `ikshaka-mcp` to batch-score candidate entities/subgraphs over Stage 1's pure-Rust `POST /v1/systemone` client in milliseconds (posting both query and calibrated probability card onto the Chatboard). Tightening proposals (**`propose_ioc_watchlist`**) apply immediately with bounded TTL + rate/cardinality caps so Stage 1 catches sibling compromised hosts; **any alert suppression or whitelisting strictly requires a Stage 3 human `ApprovalTicket`** so a prompt-injected agent or poisoned RSS item can never silence Stage 1.
+- **Pluggable Containment Execution (`ContainmentActuator`):**
+  - Built-in actuators (`Velociraptor` RW mTLS `:8001`, `suricatasc` JSON socket, host `nftables`/firewall) plus pluggable external firewalls, EDRs, or signed webhooks implement **`ContainmentActuator`** (`dry_run_healthcheck`, `apply`, `rollback_or_compensate`), persisting rollback tokens to `redb` + SQLite WAL before execution behind `SecurityProfile`, `ProtectedAssets`, `ApprovalTicket`, and `KillSwitch` (`[u] Undo` and instant `KillSwitch` compensation).
 
 ### 5.4 Stage 3 — CLI, Ratatui TUI, Modular OpenUI Pipeline & Multimodal Inputs
 - **2-Binary Operator Surface (`ikshaka` binary = `ikshaka-cli` + `ikshaka-openui` + `ikshaka-tui`):**
@@ -225,18 +229,20 @@ sequenceDiagram
     Triage->>Triage: POST /v1/systemone to BYO System-1 endpoint
     Triage->>Chat: Post Stage 1 triage summary
     Triage->>Inv: Durable redb escalation + subgraph snapshot
-    Inv->>Chat: Read recent RSS + Stage 1 context via ikshaka-mcp
+    Inv->>Chat: Read RSS + Stage 1 context & call score_with_stage1 via ikshaka-mcp
+    Chat->>Triage: Fast batch /v1/systemone co-score + bounded TTL IoC watchlist
+    Triage-->>Chat: Return calibrated probability card (suppression locked to Human)
     Inv->>Human: Stream OpenUI -> Parser -> IR -> Ratatui view
-    Inv->>Policy: Request extension install or sensitive action
-    Policy->>Policy: Quarantine, SHA-256 & risk-profile check
+    Inv->>Policy: Request extension install or ContainmentActuator action
+    Policy->>Policy: Quarantine, SHA-256, dry_run_healthcheck & risk-profile check
     Policy->>Human: Present Rust-grounded ApprovalPrompt (op, args, target)
     alt Human Approves
         Human-->>Policy: Sign scoped ApprovalTicket
-        Policy-->>Inv: Execute isolated extension / containment
+        Policy-->>Inv: Execute isolated extension / ContainmentActuator apply
     else Human Triggers Kill-Switch (Ctrl+Shift+K / F12)
         Human->>Policy: Assert AtomicBool KillSwitch
         Policy-->>Triage: Pause autonomous containment
-        Policy-->>Inv: Terminate session & revoke scoped tickets
+        Policy-->>Inv: Terminate session, revoke tickets & rollback_or_compensate
     end
 ```
 
