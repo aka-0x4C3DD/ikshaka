@@ -74,12 +74,12 @@ At the start of every new task, match every applicable row below and open its fi
 
 ## 2.3 Security Profiles, Dynamic Extensions & Diagnostic Invariants
 
-- **Security Profiles & Risk-Based Approvals (`ikshaka-policy`):** `Strict`, `Balanced`, and `Flexible` profiles govern read/write/containment/external-data actions without bypassing mandatory isolation, authentication, auditability, or the security gateway. Approvals bind to exact `(operation, arguments_digest, target, session_id)` with revocation and instant `Ctrl+Shift+K` (`F12` / `Ctrl+X Ctrl+K`) `AtomicBool` `KillSwitch`.
+- **Security Profiles & Risk-Based Approvals (`ikshaka-policy`):** `Strict`, `Balanced`, and `Flexible` profiles govern read/write/containment/external-data actions without bypassing mandatory isolation, authentication, auditability, or the security gateway. Approvals bind to exact `(operation, arguments_digest, target, session_id)` with revocation and instant `Ctrl+Shift+K` (`F12` / `Ctrl+X Ctrl+K`) `AtomicBool` `KillSwitch`. Pluggable `ContainmentActuator` implementations enforce paired `dry_run_healthcheck`, `apply`, and `rollback_or_compensate`; Stage 2 `score_with_stage1` co-scoring and TTL IoC watchlist proposals cannot suppress/whitelist Stage 1 alerts without Stage 3 human sign-off.
 - **Dynamic Tool/MCP/Skill Lifecycle (`ikshaka-extensions`):** Discovery → preview → off-sandbox `O_NOFOLLOW` quarantine → security inspection → dependency validation → permission review → human approval → isolated version-pinned install (outside Ikshaka core) → audit log → rollback.
 - **Hybrid Redaction & R3 Diagnostics:** Hybrid egress scrubs secrets/PII and blocks raw blobs/images by default. In-app issue reporting uses strictly offline archive export (`<= 2 MiB` uncompressed / `<= 512 KiB` compressed, per-report opt-in verbose logs default OFF, dual-pass scrubbing, mandatory `DiagnosticPreview`) + `<= 2,000`-byte `bug_report.yml` URL (zero `api.github.com` calls, zero GitHub tokens).
 
 ## 2.4 Status
 
-Planning, architecture, contributor docs, and CI/OBS scaffolding active (`M1–M6` planning active; [`CLAUDE.md`](CLAUDE.md) loads this file via `@AGENTS.md`).
+Planning, architecture, contributor docs, and CI/OBS scaffolding active (`M1–M7` planning active; [`CLAUDE.md`](CLAUDE.md) loads this file via `@AGENTS.md`).
 **Zero application runtime code** (`Cargo.toml`, `crates/`, `src/`, `*.rs` forbidden until Phase 0 is explicitly authorized; Phases `0–7` remain `DEFERRED / NOT STARTED`).
 Full milestone status and chronological run history: [`docs/plan.md`](docs/plan.md) · [`docs/journal.md`](docs/journal.md).

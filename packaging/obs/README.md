@@ -2,7 +2,7 @@
 
 This directory scaffolds offline, reproducible Linux distribution builds for **Ikshaka** across **RPM** (openSUSE Tumbleweed/Leap, Fedora, RHEL), **DEB** (Debian, Ubuntu), and **Arch Linux (`PKGBUILD`)** using Open Build Service (`obs-service-cargo` `v7.3.0`).
 
-> **Current Status (`M1–M6`):** Packaging manifests are validated in CI (`xmllint`, `dpkg-parsechangelog`, `bash -n`, `rpmspec`, `rpmlint`). Full binary builds begin once Phase 0–6 introduces the Rust Cargo workspace (`Cargo.toml`, `crates/`).
+> **Current Status (`M1–M7`):** Packaging manifests are validated in CI (`xmllint`, `dpkg-parsechangelog`, `bash -n`, `rpmspec`, `rpmlint`). Full binary builds begin once Phase 0–6 introduces the Rust Cargo workspace (`Cargo.toml`, `crates/`).
 
 ## Split Linux Packages (Zero Desktop GUI Dependencies)
 

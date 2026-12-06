@@ -150,3 +150,13 @@
   - Branched short-lived `chore/repo-cleanup-and-journal` from `main` @ `21e60b9`, updated `docs/plan.md` M6 row (`docs/m6-byo-headless-architecture -> main`, `DONE (main @ 21e60b9)`, CI `47640960376`, `OBS Packaging Sync` `47640967414`, branch pruning note), and appended this Run Journal entry.
   - Executed local planning-only, 21-file, 11-OBS-manifest, `AGENTS.md` size, `CLAUDE.md` line 1, relative markdown link, YAML/SVG/PNG/OBS Python, `xmllint`, `rsvg-convert`, and `bash -n packaging/obs/PKGBUILD` checks.
 - **End:** Post-merge tracker and Run Journal updates are committed on `chore/repo-cleanup-and-journal` with zero application runtime code and all 35 CI-required files preserved, ready for `--no-ff` merge into `main`, `git push origin main`, pruning of all merged non-`main` local/remote branches, stale refs, worktrees, reflogs, and loose objects, and live `main` `CI` + `obs-sync.yml` (`dry_run=true`) verification.
+
+---
+
+## M7 — Pluggable `ContainmentActuator` & Asymmetric Stage 1 ↔ Stage 2 Chatboard Loop (`2026-12-06`)
+
+- **Before:** `main` (`origin/main`) stood at `32d23dd987169306eec5521f01aa2d2dda6551e7` (`32d23dd`, after M6 cleanup/pruning), with `14` `ikshaka-core` ports and zero application runtime code. Follow-up `/grill-me` walkthrough resolved two enhancements: (1) adding a pluggable `ContainmentActuator` port (`dry_run_healthcheck`, `apply`, `rollback_or_compensate`) so external firewalls/EDRs/signed webhooks plug in alongside built-in Velociraptor RW, `suricatasc`, and host `nftables` behind `ApprovalGate` & `KillSwitch`; and (2) formalizing bidirectional Stage 1 ↔ Stage 2 Chatboard collaboration (`score_with_stage1` co-scoring + immediate TTL IoC tightening vs. mandatory Stage 3 human sign-off for alert suppression/whitelisting).
+- **During:**
+  - Branched `docs/m7-actuators-and-chatboard-loop` from `main` @ `32d23dd`.
+  - Updated `docs/architecture/system-architecture.md`, `docs/security/threat-model.md`, `docs/testing/real-world-testing-strategy.md`, `docs/IMPLEMENTATION_PLAN.md`, `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `packaging/obs/README.md`, `.github/ISSUE_TEMPLATE/{bug_report,feature_request}.yml`, `.github/PULL_REQUEST_TEMPLATE.md`, `docs/plan.md`, and `docs/journal.md` to `15` port contracts (`ContainmentActuator`) and `M1–M7`.
+- **End:** All M7 planning, threat-model, testing, contributor, and README updates are verified locally with zero application runtime code (`Cargo.toml`, `crates/`, `src/`, `*.rs` absent), ready for topic-branch CI (`gh run watch --exit-status`), `--no-ff` merge into `main`, `git push origin main`, branch pruning, and `main` CI verification.

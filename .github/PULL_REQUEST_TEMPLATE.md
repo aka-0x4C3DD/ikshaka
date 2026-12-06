@@ -4,7 +4,7 @@
 
 ## Related Milestone / Issue
 
-- Milestone / Phase: <!-- e.g., M6 or Phase N -->
+- Milestone / Phase: <!-- e.g., M7 or Phase N -->
 - Issue / Discussion: <!-- e.g., Closes #123 -->
 
 ## Verification Checklist

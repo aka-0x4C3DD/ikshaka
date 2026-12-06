@@ -5,14 +5,14 @@
 **Lightweight, modular 3-stage security monitoring, fast triage, deep AI investigation, and human-governed response platform built around a 2-binary pure-Rust core (`ikshakad` headless daemon + `ikshaka` CLI and Ratatui/OpenUI TUI) with 100% BYO telemetry, System-1 models, and agent runtimes.**
 
 > [!NOTE]
-> **Planning & Architecture Phase (`M1–M6`) — No Application Runtime Code Yet.**
+> **Planning & Architecture Phase (`M1–M7`) — No Application Runtime Code Yet.**
 > This repository currently holds the verified feasibility analysis, system architecture, STRIDE threat model, 3-tier SOC testing strategy, native CLI/TUI + OpenUI design system, CI/CD workflows, contributor guides, and split Open Build Service (OBS) packaging scaffolding. `Cargo.toml`, `crates/`, and `src/` are intentionally absent until Phase 0 implementation is authorized.
 
 ---
 
 ## Quick Start & Repository Status
 
-- **Current Phase:** Planning, architecture, contributor onboarding, and CI/OBS scaffolding (`M1–M6`). Zero application runtime code (`Cargo.toml`, `crates/`, `src/`, `*.rs`) exists until Phase 0 begins in [`docs/plan.md`](docs/plan.md).
+- **Current Phase:** Planning, architecture, contributor onboarding, and CI/OBS scaffolding (`M1–M7`). Zero application runtime code (`Cargo.toml`, `crates/`, `src/`, `*.rs`) exists until Phase 0 begins in [`docs/plan.md`](docs/plan.md).
 - **Clone & Run Local Planning Checks:**
 
   ```bash
@@ -40,7 +40,7 @@
   - **`ikshaka` (`ikshaka-cli`):** Single binary offering independent conventional CLI commands/automation AND an interactive `ratatui 0.30.2` + `crossterm 0.29.0` SSH-compatible TUI with modular OpenUI rendering (`OpenUI definitions -> Parser (openui-lang 0.1.1) -> IR -> Component Registry -> Ratatui Renderer -> Native TUI`).
 - **Modular & Extensible Ingestion (`ikshaka-ingest`):** Normalizes Velociraptor (`v0.77.4` `AGPL-3.0`), Suricata (`8.0.8` `GPL-2.0`), Zeek (`v9.0.2` / `v8.0.12`), OpenTelemetry OTLP (`:4317` / `:4318`), plus universal JSONL / TLS Syslog / Webhook / OCSF-ECS receivers via declarative TOML mapping profiles (Falco, Wazuh, osquery, Sysmon, Tetragon, Auditd) and a `0600` UDS/mTLS collector socket.
 - **Stage 1 — Fast Triage (`ikshaka-graph` + `ikshaka-triage`):** Clusters sliding-window `EntityGraph`s (`petgraph`) and queries **strictly non-autoregressive System-1 models** over one pure-Rust `POST /v1/systemone` BYO client (`Jev AI`, Hugging Face/custom `Kev`, or external `/v1/systemone`-wrapped `SemIf-OpenJev`).
-- **Stage 2 — 3-Transport BYO Hermes & Shared RSS Chatboard (`ikshaka-investigate` + `ikshaka-sandbox` + `ikshaka-extensions` + `ikshaka-chatboard`):** Connects plug-and-play to user-supplied **Hermes Agent** across **Local** (Ikshaka OS sandbox), **Container** (hardened non-root Docker/Podman), or **Remote** (SSH / mTLS ACP gateway, explicitly without claiming remote host OS sandboxing). Hermes owns reasoning; Ikshaka owns `Strict`/`Balanced`/`Flexible` security profiles, risk-based exact-bound `ApprovalGate`, embedded `ikshaka-mcp`, isolated tool/MCP/skill quarantine→pin→rollback, and the shared Stage 1–2 Threat-Intel RSS Chatboard (`feed-rs`).
+- **Stage 2 — 3-Transport BYO Hermes & Shared RSS Chatboard (`ikshaka-investigate` + `ikshaka-sandbox` + `ikshaka-extensions` + `ikshaka-chatboard`):** Connects plug-and-play to user-supplied **Hermes Agent** across **Local** (Ikshaka OS sandbox), **Container** (hardened non-root Docker/Podman), or **Remote** (SSH / mTLS ACP gateway, explicitly without claiming remote host OS sandboxing). Hermes owns reasoning; Ikshaka owns `Strict`/`Balanced`/`Flexible` security profiles, risk-based exact-bound `ApprovalGate`, pluggable `ContainmentActuator` adapters (`apply` + `rollback_or_compensate` + `dry_run_healthcheck`), embedded `ikshaka-mcp`, isolated tool/MCP/skill quarantine→pin→rollback, and the bidirectional Stage 1–2 RSS Chatboard (`score_with_stage1` batch co-scoring + asymmetric safety where TTL IoCs apply immediately while alert suppression requires human sign-off).
 - **Stage 3 — Terminal Human Oversight & Instant `KillSwitch`:** Native `ratatui` + OpenUI views, dynamic Braille/Octant `EntityGraph` rendering, multimodal human inputs (text, images via `ratatui-image`, PCAP/ELF/PE, sandboxed external `ffmpeg` video keyframes with metadata fallback), and global `Ctrl+Shift+K` / `F12` `KillSwitch`.
 
 ---
@@ -112,19 +112,21 @@ sequenceDiagram
     Triage->>Triage: POST /v1/systemone to BYO System-1 endpoint
     Triage->>Chat: Publish Stage 1 triage verdict and entities
     Triage->>Inv: Write durable redb escalation + subgraph snapshot
-    Inv->>Chat: Read correlated RSS + Stage 1 context via ikshaka-mcp
+    Inv->>Chat: Read RSS + Stage 1 context & call score_with_stage1 via ikshaka-mcp
+    Chat->>Triage: Batch /v1/systemone co-score + bounded TTL IoC watchlist
+    Triage-->>Chat: Return calibrated card (suppression requires Human ticket)
     Inv->>Human: Stream OpenUI -> Parser -> IR -> Ratatui view
     Human->>Inv: Submit multimodal evidence (text, image, video, PCAP, binary)
-    Inv->>Policy: Request isolated extension install or sensitive action
-    Policy->>Policy: Off-sandbox quarantine, SHA-256 & profile check
+    Inv->>Policy: Request extension install or ContainmentActuator action
+    Policy->>Policy: Quarantine, SHA-256, dry_run_healthcheck & profile check
     Policy->>Human: Display Rust-grounded ApprovalPrompt (op, args, target)
     alt Human Approves
         Human-->>Policy: Sign exact-bound ApprovalTicket
-        Policy-->>Inv: Execute isolated extension / scoped containment
+        Policy-->>Inv: Execute isolated extension / ContainmentActuator apply
     else Human Triggers Kill-Switch (Ctrl+Shift+K / F12)
         Human->>Policy: Flip AtomicBool KillSwitch + broadcast HaltSignal
         Policy-->>Triage: Pause autonomous containment
-        Policy-->>Inv: Terminate session & revoke scoped tickets
+        Policy-->>Inv: Terminate session, revoke tickets & rollback_or_compensate
     end
 ```
 
@@ -147,7 +149,7 @@ The planned Rust workspace (MSRV `1.100`, `13` library crates + `2` binary targe
 
 | Layer | Crates | Responsibility |
 |---|---|---|
-| **Core, Storage & Governance** | `ikshaka-core`, `ikshaka-bus`, `ikshaka-storage`, `ikshaka-policy`, `ikshaka-sandbox`, `ikshaka-extensions` | Canonical `EventEnvelope` v1 & 14 port contracts, bounded `P0`/`P1`/`P2` + `redb` outbox, lean SQLite WAL+FTS5 / `zstd` `ArtifactVault` / OS `keyring` / BYO external sinks (optional `analytics-duckdb` & `vector-lancedb`), `Strict`/`Balanced`/`Flexible` profiles, risk-bound `ApprovalGate`, `KillSwitch`, OS/OCI sandboxing, extension quarantine→pin→rollback, PII & R3 diagnostic scrubbing |
+| **Core, Storage & Governance** | `ikshaka-core`, `ikshaka-bus`, `ikshaka-storage`, `ikshaka-policy`, `ikshaka-sandbox`, `ikshaka-extensions` | Canonical `EventEnvelope` v1 & 15 port contracts (incl. `ContainmentActuator`), bounded `P0`/`P1`/`P2` + `redb` outbox, lean SQLite WAL+FTS5 / `zstd` `ArtifactVault` / OS `keyring` / BYO external sinks (optional `analytics-duckdb` & `vector-lancedb`), `Strict`/`Balanced`/`Flexible` profiles, risk-bound `ApprovalGate`, `KillSwitch`, OS/OCI sandboxing, extension quarantine→pin→rollback, PII & R3 diagnostic scrubbing |
 | **Ingestion & AI Pipelines** | `ikshaka-ingest`, `ikshaka-graph`, `ikshaka-triage`, `ikshaka-chatboard`, `ikshaka-investigate` | Modular + TOML telemetry adapters, `petgraph` sliding `EntityGraph`, pure-Rust BYO `POST /v1/systemone` Stage 1 client, `feed-rs` Stage 1–2 RSS Chatboard, 3-transport BYO Hermes ACP host + embedded `ikshaka-mcp` + SSRF-hardened proxy |
 | **Terminal OpenUI & 2 Binaries** | `ikshaka-openui`, `ikshaka-tui`, `ikshaka-daemon` (`ikshakad`), `ikshaka-cli` (`ikshaka`) | Modular `OpenUI -> openui-lang 0.1.1 Parser -> IR -> Component Registry` + pure-Rust `MediaAnalyzer` (sandboxed external `ffmpeg`, optional `video-gstreamer`), `ratatui 0.30.2` + `ratatui-image 12.0.0` TUI over UDS/`quinn` QUIC mTLS, headless `ikshakad` daemon (zero UI deps), and unified `ikshaka` CLI/TUI binary |
 
@@ -204,12 +206,12 @@ Linux distribution packages are scaffolded under [`packaging/obs/`](packaging/ob
 | [Contributor Guide](CONTRIBUTING.md) | Human onboarding, headless/BYO prerequisites, zero-mock TDD rules, local verification, and security disclosure |
 | [Agent Instructions](AGENTS.md) / [Claude Entry](CLAUDE.md) | Cross-agent rules & Task Router (`< 32 KiB`, aligned with `GEMINI.md`; `CLAUDE.md` imports `@AGENTS.md`) |
 | [Feasibility & Grill-Me Analysis](docs/feasibility/grill-me-analysis.md) | Primary-source verification, compatibility gaps, and risk analysis of all 8 external components |
-| [System Architecture](docs/architecture/system-architecture.md) | Hexagonal 15-crate 2-binary DAG, 14 port contracts, `EventEnvelope` v1, 3-stage BYO pipeline, 5 deployment profiles, and R3 diagnostics |
+| [System Architecture](docs/architecture/system-architecture.md) | Hexagonal 15-crate 2-binary DAG, 15 port contracts, `EventEnvelope` v1, 3-stage BYO pipeline, 5 deployment profiles, and R3 diagnostics |
 | [Implementation Plan & Dependency Matrix](docs/IMPLEMENTATION_PLAN.md) | Verified Rust crate/Action/BYO wire contracts, Phase 0–7 roadmap, and 3-tier SOC CI gates |
 | [Security Threat Model & Autonomy Boundaries](docs/security/threat-model.md) | Assets `A1–A6`, trust boundaries `TB-1–TB-8`, STRIDE matrix (`7` domains), 3-transport BYO Hermes perimeter, `ikshaka-extensions`, `Strict`/`Balanced`/`Flexible` profiles |
 | [Real-World Testing Strategy (Tiers 1–3)](docs/testing/real-world-testing-strategy.md) | Zero-mock test invariants, `PASS`/`FAIL`/`BLOCKED`/`NOT EXECUTED` reporting, and 12 real-world scenarios (`ING-01`–`TIER3-01`) |
 | [Native CLI & Ratatui + OpenUI Design System](design/README.md) | Terminal Jobs Map, `color.py`-verified WCAG 2.2 AA tokens, 14 UI states, `OpenUI -> Parser -> IR -> Registry -> Ratatui` mapping |
-| [Project Status Tracker](docs/plan.md) | Milestone (`M1–M6`) and Phase (`0–7`) completion status |
+| [Project Status Tracker](docs/plan.md) | Milestone (`M1–M7`) and Phase (`0–7`) completion status |
 | [Run Journal](docs/journal.md) | Chronological **Before / During / End** log of repository runs |
 | [OBS Packaging Guide](packaging/obs/README.md) | Open Build Service offline split packages (`ikshaka-daemon`, `ikshaka-cli`, `ikshaka`) |
 | [Issue & PR Templates](.github/ISSUE_TEMPLATE/bug_report.yml) / [PR Checklist](.github/PULL_REQUEST_TEMPLATE.md) | R3 pre-filled offline-diagnostics bug template (`template=bug_report.yml`) and PR compliance checklist |
