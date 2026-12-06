@@ -29,7 +29,8 @@ Every screen exists to answer one explicit operator question and expose one prim
 | *"Audit & approve tool, MCP, skill, or containment requests"* | **Approval Queue Modal / Gate** | *"What exact permission, package, hash, or command is Hermes requesting?"* | **Approve Once / Deny & Quarantine** |
 | *"Inspect Stage 1–2 shared RSS threat-intel dialogue"* | **Agent Chatboard & RSS Feed** | *"What live CVEs/IoCs are Stage 1 and Stage 2 correlating right now?"* | **Pin IoC to Watchlist / Inject Analyst Note** |
 | *"Submit multimodal evidence for analysis"* | **Multimodal Evidence Drawer** | *"What is inside this screenshot, video clip, PCAP, or binary?"* | **Attach & Analyze with Hermes** |
-| *"Configure telemetry sources, autonomy policy & mode"* | **Settings & Policy Guardrails** | *"What can Stage 1/2 do autonomously vs. requiring my sign-off?"* | **Save Policy & Verify Connectors** |
+| *"Configure telemetry sources, autonomy policy & mode"* | **Settings & Policy Guardrails** | *"What can Stage 1/2 do autonomously vs. requiring my sign-off?"* | **Save Policy & Verify Connectors** *(Stage 1 selector shows `Kev`, `SemIf-OpenJev`, `Jev` capability/context chips & calibration status)* |
+| *"Report an issue or export scrubbed diagnostics"* | **Diagnostics & Issue Report Modal** *(from Settings, Header/Help, or State `#7`)* | *"What exact sanitized data and URL will be saved or opened before I submit?"* | **Preview & Export Local Bundle / Open Pre-Filled GitHub Issue** |
 
 ---
 
@@ -109,7 +110,7 @@ Every Ikshaka screen implements all 14 lifecycle and domain states without blank
 | 4 | `loading` | Layout-steady skeleton rows/cards; never blocks unrelated panels or Kill-Switch | *"Loading historical graph window (last 15m)..."* + inline spinner |
 | 5 | `partial` | Renders available panes immediately; marks degraded sensor inline | *"Showing live OTLP & Suricata events; Velociraptor connector reconnecting..."* -> `[Retry Sensor]` |
 | 6 | `streaming` | Smooth incremental OpenUI Lang & Chatboard append; auto-scroll pauses when user scrolls up | `[Jump to Latest]` pill when scrolled back |
-| 7 | `error` | Plain-language cause + actionable retry; raw diagnostic ID collapsed under details | *"Stage 1 could not reach Kev sidecar on 127.0.0.1:8009."* -> `[Retry]` / `[View Diagnostics]` |
+| 7 | `error` | Plain-language cause + actionable retry; raw diagnostic ID collapsed under details | *"Stage 1 could not reach SemIf-OpenJev sidecar on 127.0.0.1:8010 (or Kev on 127.0.0.1:8009), or rejected an oversized (`>4k` token) / unsupported capability request."* -> `[Retry]` / `[View Diagnostics]` *(opens Diagnostics & Issue Report Modal)* |
 | 8 | `offline` | Preserves last cached SQLite/graph state visibly; auto-reconnects QUIC/feeds safely | *"Daemon link offline — showing cached snapshot from 14:22 UTC. Reconnecting..."* -> `[Reconnect Now]` |
 | 9 | `validation` | Validates on blur/submit; message sits directly below offending input without shifting neighbors | *"Timeout must be between 5 and 300 seconds."* |
 | 10 | `permission` / `approval-pending` | High-attention non-destructive gate showing exact tool/MCP/skill/containment diff, SHA-256, and blast radius | *"Hermes requests MCP tool 'shodan-lookup' (sha256:9f8a...)."* -> `[Deny & Log]` (secondary) / `[Approve Once]` (primary) |
@@ -118,12 +119,29 @@ Every Ikshaka screen implements all 14 lifecycle and domain states without blank
 | 13 | `busy-action` | Disables trigger button with inline progress label preventing double-submit | *"Applying signed approval..."* |
 | 14 | `kill-switch-active` | Persistent top critical banner (`■ PAUSED — Human Override Active`); Stage 1/2 action buttons locked | *"All autonomous containment & Hermes turns halted at 14:25 UTC."* -> `[Resume Monitoring]` (explicit human confirm) |
 
+### 4.1 Diagnostics & Issue Report Workflow (Opt-In Logs, Mandatory Preview & TUI SSH Fallback)
+
+Reusing strictly the verified semantic tokens in `§3.1`–`§3.2` (`bg_elevated`, `text_primary`, `text_muted`, `border_control`, `accent_primary`, `accent_fg_on_fill`, `state_healthy` `✓`, `state_warning` `▲`, `state_neutral` `○`) and existing radii (`12px` modal container, `8px` controls/buttons, `9999px` read-only status pills):
+
+- **Entry Points:** `Settings & Policy Guardrails` (`[Report Issue / Export Diagnostics]`, plus Stage 1 backend capability/context chips for `SemIf-OpenJev` `noul`/`choice<=16` `<=4k` tokens and offline calibration status locking Tier 1 autonomous containment until SOC temperature scaling is loaded), Global Header/Help (`[Report Issue]`), and State `#7 error` (`[View Diagnostics]`).
+- **Per-Report Opt-In Verbose Log Toggle (Default OFF):** Toggle **`Include scrubbed verbose logs (this report only)`** resets to **OFF (`false`)** on every modal open and is **never persisted globally**. Plain-language note states: *"Default export includes only system summary and manifest. Ikshaka never uploads bundles automatically or stores GitHub tokens."*
+- **Explicit Size-Cap Indicator:** Live readout displays uncompressed bytes vs **`2 MiB`** cap and estimated compressed archive bytes vs **`512 KiB`** cap (`○ Verbose logs excluded` when OFF; `▲ Oldest log lines trimmed to fit 2 MiB / 512 KiB cap (truncated: true)` when trimmed).
+- **Mandatory Inspection / Preview Step (Gate):** `[Export Local Bundle]` and `[Open Pre-Filled GitHub Issue]` remain disabled until the preview pane renders:
+  1. File list (`manifest.json`, `system_summary.json`, plus `verbose_logs.jsonl` only when opted in) with per-file byte sizes.
+  2. `redaction_counts` read-only status pills (`✓ N secrets scrubbed`, `✓ N internal hosts pseudonymized`, `✓ 0 raw blobs`).
+  3. Scrollable monospace (`JetBrains Mono 12px/13px`) preview of scrubbed logs and JSON.
+  4. Exact target GitHub Issue URL (`<= 2,000` bytes) showing zero verbose log lines or raw telemetry in query parameters.
+- **Actions & Lifecycle States (`ui-states`):**
+  - `[Export Local Bundle]` invokes `ashpd` FileChooser (GUI) or path input (CLI/TUI), writes `0600` `.tar.gz`/`.zip`, and surfaces `#11 success` with saved path and SHA-256 digest.
+  - `[Open Pre-Filled GitHub Issue]` triggers an explicit `@OpenUrl` confirmation prompt before launching the browser (`template=bug_report.yml`; the operator manually attaches the exported local bundle if desired).
+  - Covers `#4`/`#13` loading/busy (`"Scrubbing & building preview..."` preventing duplicate submit), `#9` inline path/summary validation (`aria-describedby`), `#12` line wrapping/scrolling for long scrubbed log lines without `320px`/`80x24` horizontal overflow, and `#8` offline / `OnPremAirGapped` / **TUI SSH fallback** (disables browser launch and displays a copyable full URL `[Copy URL]` / `c` alongside the exported local bundle path).
+
 ---
 
 ## 5. Accessibility (`ui-a11y`) & Responsive Layout
 
 - **WCAG 2.2 AA Targets:** Minimum `4.5:1` normal text, `3.0:1` large text & interactive control borders/graph edges (`color.py`-verified above), `>=24x24px` minimum / `44x44px` preferred GUI button hit targets.
-- **Full Keyboard Navigation:** Logical `Tab` / `Shift+Tab` order with visible `2px` `#2F81F7` / `#0969DA` focus outline; global shortcuts: `Ctrl+Shift+K` (**Instant Kill-Switch**), `Ctrl+1..6` (primary workspace tabs), `Esc` (close non-blocking drawers; blocked on pending destructive/secret modals until explicit choice), `h/j/k/l` + `Enter` in `ratatui` TUI.
+- **Full Keyboard Navigation:** Logical `Tab` / `Shift+Tab` order with visible `2px` `#2F81F7` / `#0969DA` focus outline; global shortcuts: `Ctrl+Shift+K` (**Instant Kill-Switch**), `Ctrl+1..6` (primary workspace tabs), `Esc` (close non-blocking drawers; blocked on pending destructive/secret modals until explicit choice), `h/j/k/l` + `Enter` in `ratatui` TUI. `Diagnostics & Issue Report Modal` traps `Tab` / `Shift+Tab`, enforces `>=44x44px` hit targets on the opt-in toggle, export, and issue buttons, blocks `Esc` during active file writes, and supports TUI `Space` (opt-in toggle), `e` (export bundle), `c` (copy URL), and `Enter` (confirm).
 - **Responsive Reflow Floors:**
   - **GUI (`iced`):** Reflows cleanly down to **`320px`** single-column narrow pane without horizontal overflow; max content width capped at `1440px` on ultra-wide displays (`3840px`) so lines remain readable.
   - **TUI (`ratatui`):** Operable down to **`80x24`** terminal cells, expanding into multi-pane split layouts at `>=120x36`.
@@ -149,3 +167,5 @@ Zero HTML/DOM components exist. Every generative UI component emitted by Hermes 
 | `ApprovalPrompt` | Elevated modal (`z=30`) showing exact diff, hash, scope & `Deny`/`Approve` | Centered `Clear` + `Block` overlay with explicit `y/n` confirm | Maps only to signed `ApprovalTicket` IPC; timeout = Deny |
 | `ChatboardEntry` | Provenance-tagged card (`RSS`, `Stage 1`, `Stage 2`, `Human`) | Colored provenance prefix + wrapped `Paragraph` | Immutable timestamped entry; untrusted RSS text escaped |
 | `ActionButton` | `iced::widget::button` (`8px` radius, `>=44px` target) | `[Key] Label` focusable footer bar | `@Run`, `@OpenUrl`, and `Effect::Mutation` **must** pass `ApprovalGate` |
+
+> **Native Diagnostics Modal Note:** The **Diagnostics & Issue Report Modal** (`§4.1`) is a native Rust view (not LLM-generated OpenUI) whose `[Open Pre-Filled GitHub Issue]` action still passes through `ikshaka-policy`'s `@OpenUrl` (`https://`, `<= 2,000`-byte length, and explicit operator confirmation) gate.
