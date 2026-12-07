@@ -1005,7 +1005,7 @@ async fn webhook_ocsf_receiver_mtls_axum_hmac_ocsf_ecs_and_rejections() {
 #[tokio::test]
 async fn uds_collector_receiver_mode_0600_and_peer_cred_uid_enforcement() {
     use ikshaka_ingest::declarative::{UdsCollectorConfig, UdsCollectorReceiver, current_unix_uid};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tokio::net::UnixStream;
 
     let dir = TempDirGuard::new("ikshaka-uds-collector");
@@ -1038,14 +1038,16 @@ async fn uds_collector_receiver_mode_0600_and_peer_cred_uid_enforcement() {
         .mode()
         & 0o777;
     assert_eq!(parent_mode, 0o700, "UDS parent dir must be 0700");
-    let sock_mode = fs::metadata(&sock_path)
-        .expect("sock meta")
-        .permissions()
-        .mode()
-        & 0o777;
+    let sock_meta = fs::metadata(&sock_path).expect("sock meta");
+    let sock_mode = sock_meta.permissions().mode() & 0o777;
     assert_eq!(sock_mode, 0o600, "UDS socket must be 0600");
+    assert_eq!(
+        sock_meta.uid(),
+        uid,
+        "current_unix_uid() must match real process socket UID"
+    );
 
-    // Allowed same-UID connection succeeds
+    // Allowed same-UID connection succeeds (keep stream open until poll completes)
     let mut stream = UnixStream::connect(&sock_path).await.expect("connect uds");
     let line = serde_json::json!({
         "timestamp": Utc::now().to_rfc3339(),
@@ -1062,10 +1064,15 @@ async fn uds_collector_receiver_mode_0600_and_peer_cred_uid_enforcement() {
         .await
         .expect("write uds line");
     stream.flush().await.expect("flush");
-    drop(stream);
 
     let events = poll_until_count(&receiver, 1, Duration::from_secs(5)).await;
-    assert_eq!(events.len(), 1);
+    drop(stream);
+    assert_eq!(
+        events.len(),
+        1,
+        "expected 1 UDS event for uid={uid}, stats={:?}",
+        receiver.stats()
+    );
     events[0].verify_integrity().expect("integrity ok");
     assert_eq!(events[0].host_id.as_deref(), Some("sensor-uds-01"));
     assert!(
@@ -1086,7 +1093,7 @@ async fn uds_collector_receiver_mode_0600_and_peer_cred_uid_enforcement() {
     );
     receiver.stop().await;
 
-    // Disallowed UID in allowed_uids fails peer_cred verification
+    // Disallowed UID in allowed_uids fails peer_cred verification (keep stream open until rejected_uid updates)
     let denied_sock = uds_dir.path().join("d").join("s.sock");
     let denied_receiver = UdsCollectorReceiver::new(UdsCollectorConfig {
         socket_path: denied_sock.clone(),
@@ -1100,14 +1107,23 @@ async fn uds_collector_receiver_mode_0600_and_peer_cred_uid_enforcement() {
         .start()
         .await
         .expect("start denied receiver");
-    if let Ok(mut s) = UnixStream::connect(&denied_sock).await {
-        let _ = s.write_all(format!("{line}\n").as_bytes()).await;
-        let _ = s.flush().await;
+    let denied_stream = match UnixStream::connect(&denied_sock).await {
+        Ok(mut s) => {
+            let _ = s.write_all(format!("{line}\n").as_bytes()).await;
+            let _ = s.flush().await;
+            Some(s)
+        }
+        Err(_) => None,
+    };
+    let deny_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deny_deadline && denied_receiver.stats().rejected_uid == 0 {
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    drop(denied_stream);
     assert!(
         denied_receiver.stats().rejected_uid >= 1,
-        "disallowed peer_cred UID must be rejected"
+        "disallowed peer_cred UID must be rejected, stats={:?}",
+        denied_receiver.stats()
     );
     assert!(
         denied_receiver

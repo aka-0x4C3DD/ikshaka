@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2651,12 +2651,23 @@ fn timestamp_from_epoch_auto(val: i64, path: &str) -> Result<DateTime<Utc>, Inge
     }
 }
 
-/// Returns the current process effective Unix UID using safe `UnixStream::pair` peer credentials.
+/// Returns the current process effective Unix UID via an exclusive probe file's metadata.
 #[cfg(unix)]
 pub fn current_unix_uid() -> Result<u32, IngestError> {
-    let (a, _b) = tokio::net::UnixStream::pair()?;
-    let cred = a.peer_cred()?;
-    Ok(cred.uid())
+    let probe_path = std::env::temp_dir().join(format!(
+        "ikshaka-uid-probe-{}-{}",
+        std::process::id(),
+        uuid::Uuid::now_v7()
+    ));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe_path)?;
+    let uid_res = file.metadata().map(|m| m.uid());
+    drop(file);
+    let _ = fs::remove_file(&probe_path);
+    Ok(uid_res?)
 }
 
 /// Configuration for [`UdsCollectorReceiver`] (`#[cfg(unix)]`).
