@@ -80,6 +80,6 @@ At the start of every new task, match every applicable row below and open its fi
 
 ## 2.4 Status
 
-**Phase 0 active (`feat/phase-0-foundation`):** `M1–M7` planning complete (`main @ a46121c`); workspace skeleton, `ikshaka-core`, `ikshaka-bus`, `ikshaka-storage`, and `ikshaka-policy` implementation in progress ([`CLAUDE.md`](CLAUDE.md) loads this file via `@AGENTS.md`).
-Phases `1–7` remain queued pending Phase 0 `/swarm` completion and `/teamwork` audit sign-off.
+**Phase 0 `DONE @ 95e20c9`; Phase 1 (`feat/phase-1-ingest`) `IN_PROGRESS`:** `M1–M7` planning complete (`main @ a46121c`); Phase 0 foundation (`ikshaka-core`, `ikshaka-bus`, `ikshaka-storage`, `ikshaka-policy`) verified and signed off; Phase 1 (`ikshaka-ingest`) active ([`CLAUDE.md`](CLAUDE.md) loads this file via `@AGENTS.md`).
+Phases `2–7` remain queued pending Phase 1 `/swarm` completion and `/teamwork` audit sign-off.
 Full milestone status and chronological run history: [`docs/plan.md`](docs/plan.md) · [`docs/journal.md`](docs/journal.md).

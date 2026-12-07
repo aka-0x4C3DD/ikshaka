@@ -1,0 +1,54 @@
+name = "osquery"
+source_kind = "jsonl"
+source_instance_default = "osqueryd-local"
+tenant_scope_default = "default"
+timestamp_path = "unixTime"
+timestamp_format = "unix_secs"
+host_id_path = "hostIdentifier"
+severity_path = "decorations.severity"
+confidence_default = 0.80
+rule_id_path = "name"
+mitre_paths = ["decorations.mitre_tactics"]
+
+[severity_map]
+info = "info"
+low = "low"
+medium = "medium"
+high = "high"
+critical = "critical"
+
+[process_mappings]
+pid_path = "columns.pid"
+ppid_path = "columns.parent"
+exe_path = "columns.path"
+cmdline_path = "columns.cmdline"
+uid_path = "columns.uid"
+sha256_path = "columns.sha256"
+
+[network_mappings]
+src_ip_path = "columns.local_address"
+src_port_path = "columns.local_port"
+dst_ip_path = "columns.remote_address"
+dst_port_path = "columns.remote_port"
+proto_path = "columns.protocol"
+flow_id_path = "columns.fd"
+
+[[entity_mappings]]
+path = "hostIdentifier"
+kind = "host"
+
+[[entity_mappings]]
+path = "columns.username"
+kind = "user"
+
+[[entity_mappings]]
+path = "columns.remote_address"
+kind = "ip"
+
+[[entity_mappings]]
+path = "columns.sha256"
+kind = "file_hash"
+
+[[entity_mappings]]
+path = "name"
+kind = "rule"

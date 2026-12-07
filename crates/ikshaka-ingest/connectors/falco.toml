@@ -1,0 +1,58 @@
+name = "falco"
+source_kind = "jsonl"
+source_instance_default = "falco-local"
+tenant_scope_default = "default"
+timestamp_path = "time"
+timestamp_format = "rfc3339"
+host_id_path = "hostname"
+severity_path = "priority"
+confidence_default = 0.85
+rule_id_path = "rule"
+mitre_paths = ["tags"]
+
+[severity_map]
+emergency = "critical"
+alert = "critical"
+critical = "critical"
+error = "high"
+warning = "medium"
+notice = "low"
+informational = "info"
+info = "info"
+debug = "info"
+
+[process_mappings]
+pid_path = "output_fields.proc.pid"
+ppid_path = "output_fields.proc.ppid"
+exe_path = "output_fields.proc.exepath"
+cmdline_path = "output_fields.proc.cmdline"
+uid_path = "output_fields.user.uid"
+sha256_path = "output_fields.proc.sha256"
+
+[network_mappings]
+src_ip_path = "output_fields.fd.sip"
+src_port_path = "output_fields.fd.sport"
+dst_ip_path = "output_fields.fd.dip"
+dst_port_path = "output_fields.fd.dport"
+proto_path = "output_fields.fd.l4proto"
+flow_id_path = "output_fields.fd.name"
+
+[[entity_mappings]]
+path = "hostname"
+kind = "host"
+
+[[entity_mappings]]
+path = "output_fields.user.name"
+kind = "user"
+
+[[entity_mappings]]
+path = "output_fields.fd.sip"
+kind = "ip"
+
+[[entity_mappings]]
+path = "output_fields.fd.dip"
+kind = "ip"
+
+[[entity_mappings]]
+path = "rule"
+kind = "rule"

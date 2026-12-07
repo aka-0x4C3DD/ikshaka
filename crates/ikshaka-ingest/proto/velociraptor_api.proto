@@ -1,0 +1,123 @@
+syntax = "proto3";
+
+package proto;
+
+// Clean-room wire-only gRPC contract for external Velociraptor API endpoints
+// (`AGPL-3.0` process/wire isolation; zero upstream implementation copied).
+
+message VQLEnv {
+  string key = 1;
+  string value = 2;
+}
+
+message VQLRequest {
+  string name = 1;
+  string vql = 2;
+}
+
+message VQLCollectorArgs {
+  repeated VQLEnv env = 1;
+  repeated VQLRequest query = 2;
+  uint64 max_row = 3;
+  uint64 max_wait = 4;
+  float ops_per_second = 5;
+  string org_id = 6;
+}
+
+message VQLResponse {
+  string response = 1;
+  repeated string columns = 2;
+  uint64 total_rows = 3;
+  uint64 part = 4;
+  string query_id = 5;
+  string log = 6;
+  uint64 timestamp = 7;
+}
+
+message HuntInfo {
+  string hunt_id = 1;
+  string description = 2;
+  string state = 3;
+  uint64 created_time = 4;
+  uint64 expires = 5;
+  uint64 total_clients_scheduled = 6;
+  uint64 total_clients_with_results = 7;
+  uint64 total_clients_with_errors = 8;
+  string org_id = 9;
+}
+
+message CreateHuntRequest {
+  string description = 1;
+  repeated string artifacts = 2;
+  string condition_vql = 3;
+  uint64 expires_secs = 4;
+  uint64 client_limit = 5;
+  uint64 ops_per_second = 6;
+  string org_id = 7;
+  map<string, string> parameters = 8;
+}
+
+message CreateHuntResponse {
+  string hunt_id = 1;
+  HuntInfo hunt = 2;
+}
+
+message ModifyHuntRequest {
+  string hunt_id = 1;
+  string state = 2;
+  uint64 expires_secs = 3;
+  string org_id = 4;
+}
+
+message ModifyHuntResponse {
+  HuntInfo hunt = 1;
+}
+
+message CancelHuntRequest {
+  string hunt_id = 1;
+  string reason = 2;
+  string org_id = 3;
+}
+
+message CancelHuntResponse {
+  string hunt_id = 1;
+  string state = 2;
+}
+
+message GetHuntRequest {
+  string hunt_id = 1;
+  string org_id = 2;
+}
+
+message GetHuntResponse {
+  HuntInfo hunt = 1;
+}
+
+message ListClientsRequest {
+  string search = 1;
+  uint64 offset = 2;
+  uint64 count = 3;
+  string org_id = 4;
+}
+
+message ClientInfo {
+  string client_id = 1;
+  string hostname = 2;
+  string os = 3;
+  string architecture = 4;
+  uint64 last_seen_at = 5;
+  repeated string labels = 6;
+}
+
+message ListClientsResponse {
+  repeated ClientInfo clients = 1;
+}
+
+service API {
+  rpc Query(VQLCollectorArgs) returns (stream VQLResponse);
+  rpc CreateHunt(CreateHuntRequest) returns (CreateHuntResponse);
+  rpc ModifyHunt(ModifyHuntRequest) returns (ModifyHuntResponse);
+  rpc CancelHunt(CancelHuntRequest) returns (CancelHuntResponse);
+  rpc GetHunt(GetHuntRequest) returns (GetHuntResponse);
+  rpc ListClients(ListClientsRequest) returns (ListClientsResponse);
+}
