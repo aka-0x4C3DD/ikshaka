@@ -121,11 +121,17 @@ fn sample_envelope(severity: Severity) -> EventEnvelope {
     .expect("valid sample event")
 }
 
-fn bound_ticket_for_op(operation_kind: &str, target: &str, now: DateTime<Utc>) -> ApprovalTicket {
+fn bound_ticket_for_proposal(
+    operation_kind: &str,
+    proposal: &IocWatchlistProposal,
+    scope: ApprovalScope,
+    operator_id: &str,
+    now: DateTime<Utc>,
+) -> ApprovalTicket {
     let req = ApprovalRequest::new(
         operation_kind,
-        serde_json::json!({ "target": target }),
-        target,
+        proposal.canonical_approval_arguments(),
+        &proposal.indicator_value,
         "sess-storage-test",
         BlastRadiusTier::LowReversible,
         "remove watchlist suppression",
@@ -134,14 +140,28 @@ fn bound_ticket_for_op(operation_kind: &str, target: &str, now: DateTime<Utc>) -
         now + TimeDelta::minutes(10),
     )
     .expect("valid request");
-    ApprovalTicket::issue(
-        &req,
+    ApprovalTicket::issue(&req, scope, now + TimeDelta::minutes(10), operator_id, now)
+        .expect("valid ticket")
+}
+
+fn bound_ticket_for_op(operation_kind: &str, target: &str, now: DateTime<Utc>) -> ApprovalTicket {
+    let dummy = IocWatchlistProposal {
+        proposal_id: Uuid::now_v7(),
+        proposed_by: PostProvenance::Stage2,
+        action: WatchlistAction::SuppressOrWhitelist,
+        indicator_kind: EntityKind::Ip,
+        indicator_value: target.to_owned(),
+        ttl_secs: 300,
+        reason: "test".to_owned(),
+        approval_ticket_id: None,
+    };
+    bound_ticket_for_proposal(
+        operation_kind,
+        &dummy,
         ApprovalScope::AllowOnce,
-        now + TimeDelta::minutes(10),
         "operator-alice",
         now,
     )
-    .expect("valid ticket")
 }
 
 fn bound_ticket_for(target: &str, now: DateTime<Utc>) -> ApprovalTicket {
@@ -293,15 +313,96 @@ fn sqlite_wal_incidents_and_asymmetric_watchlist_fail_closed() {
         );
     }
 
-    // Bound valid ticket authorizes suppression.
-    let valid_ticket = bound_ticket_for("198.51.100.99", now);
+    // Bound valid ticket authorizes suppression, and AllowOnce replay must fail closed.
+    let valid_ticket = bound_ticket_for_proposal(
+        "watchlist.suppress",
+        &unapproved_suppress,
+        ApprovalScope::AllowOnce,
+        "operator-alice",
+        now,
+    );
     let approved_suppress = IocWatchlistProposal {
         approval_ticket_id: Some(valid_ticket.ticket_id),
-        ..unapproved_suppress
+        ..unapproved_suppress.clone()
     };
     store
         .apply_watchlist_proposal(&approved_suppress, Some(&valid_ticket), now)
         .expect("approved suppression succeeds");
+
+    let replay_suppress = IocWatchlistProposal {
+        proposal_id: Uuid::now_v7(),
+        ..approved_suppress.clone()
+    };
+    let replay_err = store
+        .apply_watchlist_proposal(&replay_suppress, Some(&valid_ticket), now)
+        .expect_err("replayed AllowOnce ticket must fail closed");
+    assert!(matches!(replay_err, CoreError::ApprovalDenied { .. }));
+
+    // Non-AllowOnce scope must fail closed on watchlist suppression.
+    let scoped_ticket = bound_ticket_for_proposal(
+        "watchlist.suppress",
+        &unapproved_suppress,
+        ApprovalScope::AllowScopedSession { ttl_secs: 300 },
+        "operator-alice",
+        now,
+    );
+    let suppress_scoped = IocWatchlistProposal {
+        proposal_id: Uuid::now_v7(),
+        approval_ticket_id: Some(scoped_ticket.ticket_id),
+        ..unapproved_suppress.clone()
+    };
+    assert!(matches!(
+        store.apply_watchlist_proposal(&suppress_scoped, Some(&scoped_ticket), now),
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+
+    // Non-human operator_id (e.g. "policy:autonomous") must fail closed.
+    let auto_ticket = bound_ticket_for_proposal(
+        "watchlist.suppress",
+        &unapproved_suppress,
+        ApprovalScope::AllowOnce,
+        "policy:autonomous",
+        now,
+    );
+    let suppress_auto = IocWatchlistProposal {
+        proposal_id: Uuid::now_v7(),
+        approval_ticket_id: Some(auto_ticket.ticket_id),
+        ..unapproved_suppress.clone()
+    };
+    assert!(matches!(
+        store.apply_watchlist_proposal(&suppress_auto, Some(&auto_ticket), now),
+        Err(CoreError::PolicyViolation { .. })
+    ));
+
+    // Parameter drift in ttl_secs or indicator_kind must fail closed with TicketMismatch.
+    let drift_ticket = bound_ticket_for_proposal(
+        "watchlist.suppress",
+        &unapproved_suppress,
+        ApprovalScope::AllowOnce,
+        "operator-alice",
+        now,
+    );
+    let inflated_ttl = IocWatchlistProposal {
+        proposal_id: Uuid::now_v7(),
+        ttl_secs: 99_999,
+        approval_ticket_id: Some(drift_ticket.ticket_id),
+        ..unapproved_suppress.clone()
+    };
+    assert!(matches!(
+        store.apply_watchlist_proposal(&inflated_ttl, Some(&drift_ticket), now),
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    let drifted_kind = IocWatchlistProposal {
+        proposal_id: Uuid::now_v7(),
+        indicator_kind: EntityKind::Domain,
+        approval_ticket_id: Some(drift_ticket.ticket_id),
+        ..unapproved_suppress
+    };
+    assert!(matches!(
+        store.apply_watchlist_proposal(&drifted_kind, Some(&drift_ticket), now),
+        Err(CoreError::TicketMismatch { .. })
+    ));
 
     // TTL filtering: active now, expired after 601s.
     assert_eq!(store.active_watchlist(now).expect("active now").len(), 2);
@@ -319,6 +420,66 @@ fn sqlite_wal_incidents_and_asymmetric_watchlist_fail_closed() {
             .len(),
         0
     );
+
+    // AddTightening TTL cap and active cardinality cap fail closed.
+    let capped_store = SqliteStore::open(tmp.path().join("capped.sqlite3"))
+        .expect("open capped store")
+        .with_watchlist_limits(600, 2)
+        .expect("valid watchlist limits");
+    let over_ttl = IocWatchlistProposal {
+        proposal_id: Uuid::now_v7(),
+        proposed_by: PostProvenance::Stage2,
+        action: WatchlistAction::AddTightening,
+        indicator_kind: EntityKind::Ip,
+        indicator_value: "198.51.100.1".to_owned(),
+        ttl_secs: 601,
+        reason: "excessive ttl".to_owned(),
+        approval_ticket_id: None,
+    };
+    assert!(
+        capped_store
+            .apply_watchlist_proposal(&over_ttl, None, now)
+            .is_err()
+    );
+
+    for (idx, ip) in ["198.51.100.10", "198.51.100.11"].iter().enumerate() {
+        let p = IocWatchlistProposal {
+            proposal_id: Uuid::now_v7(),
+            proposed_by: PostProvenance::Stage2,
+            action: WatchlistAction::AddTightening,
+            indicator_kind: EntityKind::Ip,
+            indicator_value: (*ip).to_owned(),
+            ttl_secs: 60,
+            reason: format!("cap slot {idx}"),
+            approval_ticket_id: None,
+        };
+        capped_store
+            .apply_watchlist_proposal(&p, None, now)
+            .expect("within cardinality cap");
+    }
+    let overflow = IocWatchlistProposal {
+        proposal_id: Uuid::now_v7(),
+        proposed_by: PostProvenance::Stage2,
+        action: WatchlistAction::AddTightening,
+        indicator_kind: EntityKind::Ip,
+        indicator_value: "198.51.100.12".to_owned(),
+        ttl_secs: 60,
+        reason: "overflow".to_owned(),
+        approval_ticket_id: None,
+    };
+    assert!(matches!(
+        capped_store.apply_watchlist_proposal(&overflow, None, now),
+        Err(CoreError::CapacityExceeded { .. })
+    ));
+
+    // Expired tightening entries no longer consume cardinality cap.
+    let post_expiry = IocWatchlistProposal {
+        proposal_id: Uuid::now_v7(),
+        ..overflow
+    };
+    capped_store
+        .apply_watchlist_proposal(&post_expiry, None, now + TimeDelta::seconds(61))
+        .expect("expired tightening entries free capacity");
 }
 
 #[test]
@@ -773,6 +934,21 @@ async fn analytical_sink_ndjson_file_and_loopback_http_batch_exporter() {
         Err(CoreError::IntegrityMismatch { .. })
     ));
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let target = tmp.path().join("real_target.txt");
+        fs::write(&target, b"stay untouched").expect("write target");
+        let link_ndjson = tmp.path().join("link.ndjson");
+        symlink(&target, &link_ndjson).expect("create symlink");
+        let link_sink = NdjsonFileSink::new(&link_ndjson);
+        assert!(matches!(
+            link_sink.export_batch(&events).await,
+            Err(CoreError::PolicyViolation { .. })
+        ));
+        assert_eq!(fs::read(&target).expect("read target"), b"stay untouched");
+    }
+
     // Loopback HTTP/1.1 sink server test.
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -852,4 +1028,91 @@ async fn analytical_sink_ndjson_file_and_loopback_http_batch_exporter() {
         .await
         .expect_err("503 must error");
     assert!(matches!(err, CoreError::Transport(_)));
+}
+
+#[cfg(feature = "analytics-duckdb")]
+#[test]
+fn optional_duckdb_analytics_sink_persists_and_queries_arrow_batches() {
+    use ikshaka_storage::DuckDbAnalyticsSink;
+
+    let tmp = TempDirGuard::new("ikshaka-storage-duckdb");
+    let sink = DuckDbAnalyticsSink::open(tmp.path().join("analytics.duckdb"))
+        .expect("open duckdb analytics sink");
+
+    let e1 = sample_envelope(Severity::High);
+    let e2 = sample_envelope(Severity::High);
+    let e3 = sample_envelope(Severity::Medium);
+
+    assert_eq!(
+        sink.ingest_batch(&[e1.clone(), e2, e3])
+            .expect("ingest batch"),
+        3
+    );
+    // Re-ingesting identical event_id is idempotent.
+    assert_eq!(sink.ingest_batch(&[e1]).expect("idempotent re-ingest"), 0);
+
+    let batches = sink
+        .query_severity_counts_arrow()
+        .expect("query arrow batches");
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, 2);
+
+    // Tampered EventEnvelope must fail closed before DuckDB ingestion.
+    let mut tampered = sample_envelope(Severity::Critical);
+    tampered.severity = Severity::Low;
+    assert!(matches!(
+        sink.ingest_batch(&[tampered]),
+        Err(CoreError::IntegrityMismatch { .. })
+    ));
+}
+
+#[cfg(feature = "vector-lancedb")]
+#[tokio::test]
+async fn optional_lancedb_vector_store_persists_and_searches_nearest() {
+    use ikshaka_storage::LanceVectorStore;
+
+    let tmp = TempDirGuard::new("ikshaka-storage-lancedb");
+    let store = LanceVectorStore::connect(tmp.path().join("vectors.lance"), 4)
+        .await
+        .expect("connect lancedb");
+
+    let inserted = store
+        .upsert_embeddings(
+            "event_embeddings",
+            &[
+                (
+                    "evt-beacon".to_owned(),
+                    "prod-corp".to_owned(),
+                    vec![1.0, 0.0, 0.0, 0.0],
+                ),
+                (
+                    "evt-benign".to_owned(),
+                    "prod-corp".to_owned(),
+                    vec![0.0, 1.0, 0.0, 0.0],
+                ),
+            ],
+        )
+        .await
+        .expect("upsert embeddings");
+    assert_eq!(inserted, 2);
+
+    // Reject mismatched embedding dimensions.
+    assert!(matches!(
+        store
+            .upsert_embeddings(
+                "event_embeddings",
+                &[("bad".to_owned(), "prod".to_owned(), vec![1.0, 2.0])],
+            )
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+
+    let hits = store
+        .search_nearest("event_embeddings", &[0.98, 0.02, 0.0, 0.0], 1)
+        .await
+        .expect("vector search");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].event_id, "evt-beacon");
+    assert_eq!(hits[0].tenant_scope, "prod-corp");
+    assert!(hits[0].distance < 0.05);
 }

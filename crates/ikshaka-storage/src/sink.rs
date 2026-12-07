@@ -8,7 +8,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use crate::fs_util::{
-    ensure_non_symlink, ensure_private_dir, require_non_blank, set_unix_mode, storage_err,
+    ensure_non_symlink, ensure_private_dir, map_open_error, require_non_blank, set_unix_mode,
+    storage_err,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,12 +49,15 @@ impl NdjsonFileSink {
         }
         ensure_non_symlink(&self.path)?;
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+
+        let mut file = opts
             .open(&self.path)
             .await
-            .map_err(|e| storage_err("open ndjson sink file", e))?;
+            .map_err(|e| map_open_error("open ndjson sink file", &self.path, e))?;
         set_unix_mode(&self.path, 0o600)?;
 
         file.write_all(&payload)
