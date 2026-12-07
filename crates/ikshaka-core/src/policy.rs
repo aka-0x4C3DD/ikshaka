@@ -8,6 +8,53 @@ use crate::envelope::ArtifactId;
 use crate::error::CoreError;
 use crate::hash::{canonical_json_sha256, require_non_empty};
 
+const NON_HUMAN_CALLER_PREFIXES: &[&str] = &[
+    "stage1",
+    "stage2",
+    "hermes",
+    "agent",
+    "system",
+    "daemon",
+    "ikshakad",
+    "policy",
+    "bot",
+    "mcp",
+    "auto",
+    "autonomous",
+    "llm",
+    "model",
+    "cron",
+    "skill",
+    "rss",
+    "extension",
+    "ai",
+];
+
+/// Validates that an operator identifier represents a human operator rather than an automated agent.
+pub fn validate_human_operator_id(operator_id: &str) -> Result<(), CoreError> {
+    let trimmed = operator_id.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Validation {
+            field: "operator_id".to_owned(),
+            reason: "human operator_id must not be empty".to_owned(),
+        });
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in NON_HUMAN_CALLER_PREFIXES {
+        if lower == *prefix
+            || lower
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(['-', '_', ':', '/', '.']))
+        {
+            return Err(CoreError::PolicyViolation {
+                rule: "kill_switch.human_caller_required".to_owned(),
+                reason: format!("non-human caller `{trimmed}` cannot authorize or reset policy"),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Deployment topology controlling outbound Hybrid cloud egress gates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,6 +160,17 @@ impl ApprovalRequest {
     }
 }
 
+fn verify_request_arguments_digest(request: &ApprovalRequest) -> Result<(), CoreError> {
+    let expected = canonical_json_sha256(&request.canonical_arguments)?;
+    if request.canonical_arguments_digest != expected {
+        return Err(CoreError::IntegrityMismatch {
+            expected,
+            actual: request.canonical_arguments_digest.clone(),
+        });
+    }
+    Ok(())
+}
+
 /// Cryptographically bound human approval ticket tied to exact execution parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalTicket {
@@ -141,12 +199,16 @@ impl ApprovalTicket {
     ) -> Result<Self, CoreError> {
         let operator_id = operator_id.into();
         require_non_empty("operator_id", &operator_id)?;
+        if issued_at > request.expires_at {
+            return Err(CoreError::ApprovalExpired);
+        }
         if expiry_utc < issued_at {
             return Err(CoreError::Validation {
                 field: "expiry_utc".to_owned(),
                 reason: "expiry_utc must not precede issued_at".to_owned(),
             });
         }
+        verify_request_arguments_digest(request)?;
 
         let binding_sha256 = Self::compute_binding_sha256(
             &request.operation_kind,
@@ -192,6 +254,25 @@ impl ApprovalTicket {
         ))
     }
 
+    /// Recomputes and verifies `binding_sha256` against the ticket's bound fields.
+    pub fn verify_integrity(&self) -> Result<(), CoreError> {
+        let expected = Self::compute_binding_sha256(
+            &self.operation_kind,
+            &self.canonical_arguments_digest,
+            &self.target,
+            &self.session_id,
+            self.expiry_utc,
+            &self.operator_id,
+        )?;
+        if self.binding_sha256 != expected {
+            return Err(CoreError::IntegrityMismatch {
+                expected,
+                actual: self.binding_sha256.clone(),
+            });
+        }
+        Ok(())
+    }
+
     /// Fails closed on revocation, expiration, parameter drift, or binding digest tampering.
     pub fn verify_binding(
         &self,
@@ -203,7 +284,7 @@ impl ApprovalTicket {
                 reason: "approval ticket has been revoked".to_owned(),
             });
         }
-        if now > self.expiry_utc {
+        if now > self.expiry_utc || now > request.expires_at {
             return Err(CoreError::ApprovalExpired);
         }
 
@@ -232,21 +313,8 @@ impl ApprovalTicket {
             }
         }
 
-        let expected = Self::compute_binding_sha256(
-            &self.operation_kind,
-            &self.canonical_arguments_digest,
-            &self.target,
-            &self.session_id,
-            self.expiry_utc,
-            &self.operator_id,
-        )?;
-        if self.binding_sha256 != expected {
-            return Err(CoreError::IntegrityMismatch {
-                expected,
-                actual: self.binding_sha256.clone(),
-            });
-        }
-        Ok(())
+        verify_request_arguments_digest(request)?;
+        self.verify_integrity()
     }
 }
 

@@ -31,7 +31,7 @@ pub use pipeline::{
 pub use policy::{
     ActuatorKind, ApprovalRequest, ApprovalScope, ApprovalTicket, BlastRadiusTier,
     ContainmentIntent, ContainmentOutcome, ContainmentReceipt, DeploymentTopology, HaltSignal,
-    KillTriggerSource, SecurityProfile,
+    KillTriggerSource, SecurityProfile, validate_human_operator_id,
 };
 pub use ports::{
     AgentTransport, ApprovalGate, ArtifactVault, BoxFuture, ChatboardHub, ContainmentActuator,
