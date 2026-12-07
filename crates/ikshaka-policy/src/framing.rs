@@ -604,15 +604,27 @@ impl OpenUiPolicyFilter {
             });
         }
         let q_upper = query.trim().to_ascii_uppercase();
-        for forbidden_kw in [
-            "INSERT ", "UPDATE ", "DELETE ", "DROP ", "ALTER ", "ATTACH ", "PRAGMA ",
-        ] {
-            if q_upper.contains(forbidden_kw) {
-                return Err(CoreError::PolicyViolation {
-                    rule: "openui.effect_fetch_mutating_query".to_owned(),
-                    reason: "OpenUI Query/Fetch must be strictly read-only".to_owned(),
-                });
-            }
+        if q_upper
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|tok| {
+                matches!(
+                    tok,
+                    "INSERT"
+                        | "UPDATE"
+                        | "DELETE"
+                        | "DROP"
+                        | "ALTER"
+                        | "ATTACH"
+                        | "PRAGMA"
+                        | "REPLACE"
+                        | "CREATE"
+                )
+            })
+        {
+            return Err(CoreError::PolicyViolation {
+                rule: "openui.effect_fetch_mutating_query".to_owned(),
+                reason: "OpenUI Query/Fetch must be strictly read-only".to_owned(),
+            });
         }
         Ok(())
     }

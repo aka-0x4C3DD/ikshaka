@@ -1411,6 +1411,263 @@ fn adversarial_edge_cases_entropy_ssrf_obfuscation_openui_and_human_reset() {
     ));
 }
 
+#[tokio::test]
+async fn verifier_regressions_filehash_envelope_fields_ttl_mismatch_and_sql_whitespace() {
+    // 1. FileHash non-hex / secret evasion + secondary envelope field scrubbing & validation
+    let kill = Arc::new(AtomicKillSwitch::new());
+    let gate = Arc::new(PolicyApprovalGate::new(
+        SecurityProfile::Balanced,
+        ProtectedAssets::default(),
+        kill.clone(),
+    ));
+    let hybrid = HybridEgressGate::new(gate.clone());
+    let mut pseudo = SessionPseudonymizer::from_salt(Zeroizing::new([0x33; 32]));
+
+    let now = Utc::now();
+    let valid_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let evasive = EventEnvelope::new(EventEnvelopeInput {
+        ingest_ts: now,
+        source_ts: now,
+        source_kind: SourceKind::Suricata,
+        source_instance: "suricata-edge".to_owned(),
+        host_id: Some("web-01.corp.internal".to_owned()),
+        tenant_scope: "tenant-sk-live1234567890-10.0.0.5".to_owned(),
+        severity: Severity::High,
+        confidence: 0.95,
+        entities: vec![
+            EntityRef {
+                kind: EntityKind::FileHash,
+                id: "sk-live1234567890".to_owned(),
+                label: "10.0.0.5".to_owned(),
+                attributes: BTreeMap::new(),
+            },
+            EntityRef {
+                kind: EntityKind::FileHash,
+                id: valid_sha256.to_owned(),
+                label: "sha256".to_owned(),
+                attributes: BTreeMap::new(),
+            },
+            EntityRef {
+                kind: EntityKind::Ip,
+                id: "198.51.100.7".to_owned(),
+                label: "ghp_1234567890abcdef".to_owned(),
+                attributes: BTreeMap::new(),
+            },
+        ],
+        network_tuple: Some(NetworkTuple {
+            src_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+            src_port: 12345,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+            dst_port: 443,
+            proto: "tcp".to_owned(),
+            flow_id: Some("flow-10.0.0.5-sk-live1234567890".to_owned()),
+        }),
+        process_ctx: None,
+        mitre_tactics: vec!["TA0011".to_owned(), "ghs_1122334455667788".to_owned()],
+        raw_ref: None,
+        trace_id: Some("sk-trace1234567890".to_owned()),
+        span_id: Some("AKIAIOSFODNN7EXAMPLE".to_owned()),
+        redaction_state: RedactionState::RawLocal,
+    })
+    .unwrap();
+
+    let (scrubbed, _) = hybrid
+        .prepare_envelope_for_hybrid(&evasive, &mut pseudo)
+        .expect("prepare evasive envelope");
+    let serialized = serde_json::to_string(&scrubbed).unwrap();
+    for leak in [
+        "sk-live1234567890",
+        "10.0.0.5",
+        "ghp_1234567890abcdef",
+        "ghs_1122334455667788",
+        "sk-trace1234567890",
+        "AKIAIOSFODNN7EXAMPLE",
+    ] {
+        assert!(
+            !serialized.contains(leak),
+            "leak `{leak}` survived: {serialized}"
+        );
+    }
+    assert!(
+        serialized.contains(valid_sha256),
+        "strict FileHash must remain exempted"
+    );
+    hybrid
+        .validate_hybrid_envelope_egress(&scrubbed)
+        .expect("properly scrubbed envelope validates");
+
+    // Unredacted PiiScrubbed envelopes failing FileHash / secondary field checks MUST fail closed!
+    let base_clean = scrubbed.clone();
+    let mut non_hex_fh = base_clean.clone();
+    non_hex_fh.entities[0].id = "not-a-hex-hash".to_owned();
+    non_hex_fh.recompute_integrity().unwrap();
+    assert!(
+        hybrid.validate_hybrid_envelope_egress(&non_hex_fh).is_err(),
+        "non-hex unredacted FileHash id must fail"
+    );
+
+    let mut leak_fh_secret = base_clean.clone();
+    leak_fh_secret.entities[0].id = "sk-live1234567890".to_owned();
+    leak_fh_secret.recompute_integrity().unwrap();
+    assert!(
+        hybrid
+            .validate_hybrid_envelope_egress(&leak_fh_secret)
+            .is_err()
+    );
+
+    let mut leak_fh_label = base_clean.clone();
+    leak_fh_label.entities[1].label = "10.0.0.5".to_owned();
+    leak_fh_label.recompute_integrity().unwrap();
+    assert!(
+        hybrid
+            .validate_hybrid_envelope_egress(&leak_fh_label)
+            .is_err()
+    );
+
+    let mut leak_tenant = base_clean.clone();
+    leak_tenant.tenant_scope = "10.0.0.5".to_owned();
+    leak_tenant.recompute_integrity().unwrap();
+    assert!(
+        hybrid
+            .validate_hybrid_envelope_egress(&leak_tenant)
+            .is_err()
+    );
+
+    let mut leak_tactic = base_clean.clone();
+    leak_tactic
+        .mitre_tactics
+        .push("sk-leak1234567890".to_owned());
+    leak_tactic.recompute_integrity().unwrap();
+    assert!(
+        hybrid
+            .validate_hybrid_envelope_egress(&leak_tactic)
+            .is_err()
+    );
+
+    let mut leak_trace = base_clean.clone();
+    leak_trace.trace_id = Some("ghp_1234567890abcdef".to_owned());
+    leak_trace.recompute_integrity().unwrap();
+    assert!(hybrid.validate_hybrid_envelope_egress(&leak_trace).is_err());
+
+    let mut leak_span = base_clean.clone();
+    leak_span.span_id = Some("AKIAIOSFODNN7EXAMPLE".to_owned());
+    leak_span.recompute_integrity().unwrap();
+    assert!(hybrid.validate_hybrid_envelope_egress(&leak_span).is_err());
+
+    let mut leak_flow = base_clean;
+    leak_flow.network_tuple.as_mut().unwrap().flow_id = Some("10.0.0.5".to_owned());
+    leak_flow.recompute_integrity().unwrap();
+    assert!(hybrid.validate_hybrid_envelope_egress(&leak_flow).is_err());
+
+    // 2. ContainmentCoordinator rejects intent.ttl_secs drift vs ApprovalRequest ttl_secs
+    let coord = ContainmentCoordinator::new(gate, kill);
+    let act = RecordingFirewallActuator::new(true, 0);
+    let ttl_req = ApprovalRequest::new(
+        "containment.block_ip",
+        serde_json::json!({
+            "ip": "203.0.113.42",
+            "ttl_secs": 300,
+            "calibrated": true,
+            "confidence": 0.96
+        }),
+        "203.0.113.42",
+        "sess-ttl",
+        BlastRadiusTier::LowReversible,
+        "delete nftables rule",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .unwrap();
+
+    for bad_ttl in [Some(86_400), None] {
+        let bad_intent = ContainmentIntent {
+            intent_id: Uuid::now_v7(),
+            actuator_kind: ActuatorKind::HostFirewall,
+            operation_kind: "containment.block_ip".to_owned(),
+            target: "203.0.113.42".to_owned(),
+            ttl_secs: bad_ttl,
+            rollback_token: "rb-ttl".to_owned(),
+            parameters: BTreeMap::new(),
+            ticket_id: None,
+        };
+        assert!(
+            matches!(
+                coord
+                    .execute_containment(&act, &bad_intent, &ttl_req, None)
+                    .await,
+                Err(CoreError::TicketMismatch { .. })
+            ),
+            "intent ttl_secs={bad_ttl:?} must fail with TicketMismatch"
+        );
+    }
+
+    // Matching TTL succeeds autonomously under Balanced
+    let ok_intent = ContainmentIntent {
+        intent_id: Uuid::now_v7(),
+        actuator_kind: ActuatorKind::HostFirewall,
+        operation_kind: "containment.block_ip".to_owned(),
+        target: "203.0.113.42".to_owned(),
+        ttl_secs: Some(300),
+        rollback_token: "rb-ttl".to_owned(),
+        parameters: BTreeMap::new(),
+        ticket_id: None,
+    };
+    let ok_res = coord
+        .execute_containment(&act, &ok_intent, &ttl_req, None)
+        .await
+        .unwrap();
+    assert_eq!(ok_res.outcome, ContainmentOutcome::Applied);
+
+    // 3. OpenUiPolicyFilter blocks SQL mutations separated by newline/tab or REPLACE/CREATE
+    let filter = OpenUiPolicyFilter::new(EgressPolicyConfig::hybrid_operator(Vec::<String>::new()));
+    for bad_sql in [
+        "DELETE\nFROM incidents",
+        "DROP\tTABLE incidents",
+        "REPLACE INTO incidents VALUES (1)",
+        "CREATE TABLE evil (id INT)",
+    ] {
+        let mut ir = OpenUiIr {
+            root: OpenUiNode {
+                id: "r".to_owned(),
+                component: OpenUiComponentKind::Stack,
+                props: BTreeMap::new(),
+                children: vec![],
+            },
+            effects: vec![OpenUiEffect::Fetch {
+                target: "ikshakad://incidents".to_owned(),
+                query: bad_sql.to_owned(),
+            }],
+            fallback_text: None,
+        };
+        assert!(
+            matches!(
+                filter.filter_effects(&mut ir, SecurityProfile::Balanced),
+                Err(CoreError::PolicyViolation { .. })
+            ),
+            "mutating SQL `{bad_sql}` must be blocked"
+        );
+    }
+
+    // Benign column containing `deleted` substring (e.g. `deleted_at`) must still pass!
+    let mut benign_ir = OpenUiIr {
+        root: OpenUiNode {
+            id: "r".to_owned(),
+            component: OpenUiComponentKind::Stack,
+            props: BTreeMap::new(),
+            children: vec![],
+        },
+        effects: vec![OpenUiEffect::Fetch {
+            target: "ikshakad://incidents".to_owned(),
+            query: "SELECT id, deleted_at FROM incidents LIMIT 10".to_owned(),
+        }],
+        fallback_text: None,
+    };
+    filter
+        .filter_effects(&mut benign_ir, SecurityProfile::Balanced)
+        .expect("benign SELECT with deleted_at identifier must pass");
+}
+
 #[cfg(all(unix, feature = "tier-privileged"))]
 #[test]
 fn tier2_privileged_export_enforces_nofollow_and_mode_0600_even_under_elevated_uid() {

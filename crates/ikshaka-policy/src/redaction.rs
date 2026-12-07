@@ -380,6 +380,14 @@ impl SecretScrubber {
                 continue;
             }
 
+            // Catch embedded secret prefixes inside compound hyphen/underscore tokens
+            if let Some(scrubbed_compound) = scrub_embedded_secret_prefixes(tok, counts) {
+                out.push_str(&scrubbed_compound);
+                pending_key = None;
+                prev_path_seg = None;
+                continue;
+            }
+
             // Usernames in path or user= context or registered known_users
             if is_user_path_seg || is_user_key || self.known_users.contains(tok) {
                 let p = pseudo.pseudonymize(PseudonymKind::User, tok);
@@ -492,6 +500,65 @@ fn is_pseudonym_token(tok: &str) -> bool {
         && tok
             .rsplit_once('-')
             .is_some_and(|(_, hex)| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn scrub_embedded_secret_prefixes(tok: &str, counts: &mut RedactionCounts) -> Option<String> {
+    let bytes = tok.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i < bytes.len() {
+        let boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let mut matched_len = None;
+        if boundary_ok {
+            for prefix in SECRET_PREFIXES {
+                if let Some(after) = tok[i..].strip_prefix(prefix) {
+                    let mut secret_len = prefix.len();
+                    let after_bytes = after.as_bytes();
+                    let mut j = 0usize;
+                    while j < after_bytes.len() {
+                        if after[j..].starts_with("-IP-INT-")
+                            || after[j..].starts_with("-HOST-")
+                            || after[j..].starts_with("-USER-")
+                        {
+                            break;
+                        }
+                        let b = after_bytes[j];
+                        if b.is_ascii_alphanumeric()
+                            || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/')
+                        {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if j >= 4 {
+                        secret_len += j;
+                        matched_len = Some(secret_len);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(slen) = matched_len {
+            if !changed {
+                out.push_str(&tok[..i]);
+                changed = true;
+            }
+            out.push_str("[REDACTED:SECRET_PREFIX]");
+            counts.secrets_scrubbed += 1;
+            i += slen;
+        } else {
+            let ch = tok[i..].chars().next().unwrap_or('\0');
+            if changed {
+                out.push(ch);
+            }
+            i += ch.len_utf8();
+        }
+    }
+
+    changed.then_some(out)
 }
 
 fn matches_secret_prefix(tok: &str) -> bool {
@@ -671,7 +738,7 @@ fn pseudonymize_ips_in_text(
     out
 }
 
-fn try_match_ip_at(input: &str, start: usize) -> Option<(usize, IpAddr)> {
+pub(crate) fn try_match_ip_at(input: &str, start: usize) -> Option<(usize, IpAddr)> {
     let bytes = input.as_bytes();
     if start > 0 {
         let prev = bytes[start - 1];
@@ -731,8 +798,7 @@ fn try_match_ip_at(input: &str, start: usize) -> Option<(usize, IpAddr)> {
             }
         }
         if dots == 3
-            && (end == bytes.len()
-                || (!bytes[end].is_ascii_alphanumeric() && !matches!(bytes[end], b'-' | b'_')))
+            && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric())
             && let Ok(v4) = input[start..end].parse::<Ipv4Addr>()
         {
             return Some((end, IpAddr::V4(v4)));
@@ -817,6 +883,28 @@ impl HybridEgressGate {
         out.source_instance = scrubbed_instance;
         merge_counts(&mut counts, &inst_counts);
 
+        let (scrubbed_tenant, tenant_counts) =
+            local_scrubber.scrub_with_pseudonymizer(&out.tenant_scope, pseudo);
+        out.tenant_scope = scrubbed_tenant;
+        merge_counts(&mut counts, &tenant_counts);
+
+        for tactic in &mut out.mitre_tactics {
+            let (t_s, tc) = local_scrubber.scrub_with_pseudonymizer(tactic, pseudo);
+            *tactic = t_s;
+            merge_counts(&mut counts, &tc);
+        }
+
+        if let Some(tid) = out.trace_id.take() {
+            let (t_s, tc) = local_scrubber.scrub_with_pseudonymizer(&tid, pseudo);
+            out.trace_id = Some(t_s);
+            merge_counts(&mut counts, &tc);
+        }
+        if let Some(sid) = out.span_id.take() {
+            let (s_s, sc) = local_scrubber.scrub_with_pseudonymizer(&sid, pseudo);
+            out.span_id = Some(s_s);
+            merge_counts(&mut counts, &sc);
+        }
+
         let mut new_entities = Vec::with_capacity(out.entities.len());
         for mut ent in out.entities {
             match ent.kind {
@@ -838,9 +926,37 @@ impl HybridEgressGate {
                         ent.id = tag.clone();
                         ent.label = tag;
                         counts.ips_pseudonymized += 1;
+                    } else {
+                        let (id_s, c1) = local_scrubber.scrub_with_pseudonymizer(&ent.id, pseudo);
+                        let (lbl_s, c2) =
+                            local_scrubber.scrub_with_pseudonymizer(&ent.label, pseudo);
+                        ent.id = id_s;
+                        ent.label = lbl_s;
+                        merge_counts(&mut counts, &c1);
+                        merge_counts(&mut counts, &c2);
                     }
                 }
-                EntityKind::FileHash => {}
+                EntityKind::FileHash => {
+                    if !is_strict_file_hash(&ent.id) {
+                        let (id_s, c1) = local_scrubber.scrub_with_pseudonymizer(&ent.id, pseudo);
+                        ent.id = if is_strict_file_hash(&id_s)
+                            || id_s.starts_with("[REDACTED:")
+                            || is_pseudonym_token(&id_s)
+                        {
+                            id_s
+                        } else {
+                            counts.secrets_scrubbed += 1;
+                            "[REDACTED:NON_HEX_FILE_HASH]".to_owned()
+                        };
+                        merge_counts(&mut counts, &c1);
+                    }
+                    if !is_strict_file_hash(&ent.label) {
+                        let (lbl_s, c2) =
+                            local_scrubber.scrub_with_pseudonymizer(&ent.label, pseudo);
+                        ent.label = lbl_s;
+                        merge_counts(&mut counts, &c2);
+                    }
+                }
                 _ => {
                     let (id_s, c1) = local_scrubber.scrub_with_pseudonymizer(&ent.id, pseudo);
                     let (lbl_s, c2) = local_scrubber.scrub_with_pseudonymizer(&ent.label, pseudo);
@@ -859,21 +975,29 @@ impl HybridEgressGate {
         }
         out.entities = new_entities;
 
-        if let Some(tuple) = out.network_tuple.clone()
-            && (is_internal_ip(tuple.src_ip) || is_internal_ip(tuple.dst_ip))
-        {
-            // Ensure pseudonymized internal IP entities exist while stripping raw internal IpAddr.
-            if is_internal_ip(tuple.src_ip) {
-                let tag = pseudo.pseudonymize(PseudonymKind::InternalIp, &tuple.src_ip.to_string());
-                counts.ips_pseudonymized += 1;
-                push_ip_entity_if_missing(&mut out.entities, tag);
+        if let Some(mut tuple) = out.network_tuple.take() {
+            if is_internal_ip(tuple.src_ip) || is_internal_ip(tuple.dst_ip) {
+                // Ensure pseudonymized internal IP entities exist while stripping raw internal IpAddr.
+                if is_internal_ip(tuple.src_ip) {
+                    let tag =
+                        pseudo.pseudonymize(PseudonymKind::InternalIp, &tuple.src_ip.to_string());
+                    counts.ips_pseudonymized += 1;
+                    push_ip_entity_if_missing(&mut out.entities, tag);
+                }
+                if is_internal_ip(tuple.dst_ip) {
+                    let tag =
+                        pseudo.pseudonymize(PseudonymKind::InternalIp, &tuple.dst_ip.to_string());
+                    counts.ips_pseudonymized += 1;
+                    push_ip_entity_if_missing(&mut out.entities, tag);
+                }
+            } else {
+                if let Some(fid) = tuple.flow_id.take() {
+                    let (fid_s, fc) = local_scrubber.scrub_with_pseudonymizer(&fid, pseudo);
+                    tuple.flow_id = Some(fid_s);
+                    merge_counts(&mut counts, &fc);
+                }
+                out.network_tuple = Some(tuple);
             }
-            if is_internal_ip(tuple.dst_ip) {
-                let tag = pseudo.pseudonymize(PseudonymKind::InternalIp, &tuple.dst_ip.to_string());
-                counts.ips_pseudonymized += 1;
-                push_ip_entity_if_missing(&mut out.entities, tag);
-            }
-            out.network_tuple = None;
         }
 
         if let Some(mut pctx) = out.process_ctx.take() {
@@ -884,6 +1008,15 @@ impl HybridEgressGate {
                 let (cmd_s, c2) = local_scrubber.scrub_with_pseudonymizer(&cmd, pseudo);
                 pctx.cmdline = Some(cmd_s);
                 merge_counts(&mut counts, &c2);
+            }
+            if let Some(sha) = pctx.sha256.take() {
+                pctx.sha256 = Some(if is_strict_file_hash(&sha) {
+                    sha
+                } else {
+                    let (sha_s, sc) = local_scrubber.scrub_with_pseudonymizer(&sha, pseudo);
+                    merge_counts(&mut counts, &sc);
+                    sha_s
+                });
             }
             out.process_ctx = Some(pctx);
         }
@@ -911,13 +1044,16 @@ impl HybridEgressGate {
                 reason: "ArtifactId raw_ref must never leave on-prem to Hybrid cloud".to_owned(),
             });
         }
-        if let Some(tuple) = &envelope.network_tuple
-            && (is_internal_ip(tuple.src_ip) || is_internal_ip(tuple.dst_ip))
-        {
-            return Err(CoreError::PolicyViolation {
-                rule: "hybrid_egress.internal_ip_leak".to_owned(),
-                reason: "unpseudonymized internal IP in network_tuple".to_owned(),
-            });
+        if let Some(tuple) = &envelope.network_tuple {
+            if is_internal_ip(tuple.src_ip) || is_internal_ip(tuple.dst_ip) {
+                return Err(CoreError::PolicyViolation {
+                    rule: "hybrid_egress.internal_ip_leak".to_owned(),
+                    reason: "unpseudonymized internal IP in network_tuple".to_owned(),
+                });
+            }
+            if let Some(flow_id) = &tuple.flow_id {
+                crate::diagnostics::verify_no_residual_leaks(flow_id)?;
+            }
         }
         for ent in &envelope.entities {
             if matches!(ent.kind, EntityKind::Host) && !ent.id.starts_with("HOST-") {
@@ -941,6 +1077,22 @@ impl HybridEgressGate {
                     reason: "unpseudonymized internal IP entity".to_owned(),
                 });
             }
+            if matches!(ent.kind, EntityKind::FileHash)
+                && !is_strict_file_hash(&ent.id)
+                && !ent.id.starts_with("[REDACTED:")
+                && !is_pseudonym_token(&ent.id)
+            {
+                return Err(CoreError::PolicyViolation {
+                    rule: "hybrid_egress.invalid_file_hash".to_owned(),
+                    reason: "FileHash entity id must be a strict hex hash or redacted marker"
+                        .to_owned(),
+                });
+            }
+            crate::diagnostics::verify_no_residual_leaks(&ent.id)?;
+            crate::diagnostics::verify_no_residual_leaks(&ent.label)?;
+            for val in ent.attributes.values() {
+                crate::diagnostics::verify_no_residual_leaks(val)?;
+            }
         }
         if let Some(host_id) = &envelope.host_id
             && !host_id.starts_with("HOST-")
@@ -951,15 +1103,23 @@ impl HybridEgressGate {
             });
         }
         crate::diagnostics::verify_no_residual_leaks(&envelope.source_instance)?;
+        crate::diagnostics::verify_no_residual_leaks(&envelope.tenant_scope)?;
+        for tactic in &envelope.mitre_tactics {
+            crate::diagnostics::verify_no_residual_leaks(tactic)?;
+        }
+        if let Some(tid) = &envelope.trace_id {
+            crate::diagnostics::verify_no_residual_leaks(tid)?;
+        }
+        if let Some(sid) = &envelope.span_id {
+            crate::diagnostics::verify_no_residual_leaks(sid)?;
+        }
         if let Some(pctx) = &envelope.process_ctx {
             crate::diagnostics::verify_no_residual_leaks(&pctx.exe)?;
             if let Some(cmd) = &pctx.cmdline {
                 crate::diagnostics::verify_no_residual_leaks(cmd)?;
             }
-        }
-        for ent in &envelope.entities {
-            for val in ent.attributes.values() {
-                crate::diagnostics::verify_no_residual_leaks(val)?;
+            if let Some(sha) = &pctx.sha256 {
+                crate::diagnostics::verify_no_residual_leaks(sha)?;
             }
         }
         envelope.verify_integrity()
