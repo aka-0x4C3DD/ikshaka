@@ -42,15 +42,27 @@ pub fn validate_human_operator_id(operator_id: &str) -> Result<(), CoreError> {
     let lower = trimmed.to_ascii_lowercase();
     for prefix in NON_HUMAN_CALLER_PREFIXES {
         if lower == *prefix
-            || lower
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with(['-', '_', ':', '/', '.']))
+            || lower.strip_prefix(prefix).is_some_and(|rest| {
+                rest.starts_with(|c: char| {
+                    matches!(c, '-' | '_' | ':' | '/' | '.') || c.is_whitespace() || c.is_control()
+                })
+            })
         {
             return Err(CoreError::PolicyViolation {
                 rule: "kill_switch.human_caller_required".to_owned(),
                 reason: format!("non-human caller `{trimmed}` cannot authorize or reset policy"),
             });
         }
+    }
+    if operator_id
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(CoreError::Validation {
+            field: "operator_id".to_owned(),
+            reason: "human operator_id must not contain control or whitespace characters"
+                .to_owned(),
+        });
     }
     Ok(())
 }
@@ -189,7 +201,8 @@ pub struct ApprovalTicket {
 }
 
 impl ApprovalTicket {
-    /// Issues a ticket cryptographically bound to `(op, args_digest, target, session, expiry, operator)`.
+    /// Issues a ticket cryptographically bound to `(ticket_id, request_id, op, args_digest,
+    /// target, session, scope, expiry, operator, issued_at)`.
     pub fn issue(
         request: &ApprovalRequest,
         scope: ApprovalScope,
@@ -210,17 +223,22 @@ impl ApprovalTicket {
         }
         verify_request_arguments_digest(request)?;
 
+        let ticket_id = Uuid::now_v7();
         let binding_sha256 = Self::compute_binding_sha256(
+            ticket_id,
+            request.request_id,
             &request.operation_kind,
             &request.canonical_arguments_digest,
             &request.target,
             &request.session_id,
+            scope,
             expiry_utc,
             &operator_id,
+            issued_at,
         )?;
 
         Ok(Self {
-            ticket_id: Uuid::now_v7(),
+            ticket_id,
             request_id: request.request_id,
             operation_kind: request.operation_kind.clone(),
             canonical_arguments_digest: request.canonical_arguments_digest.clone(),
@@ -235,34 +253,48 @@ impl ApprovalTicket {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compute_binding_sha256(
+        ticket_id: Uuid,
+        request_id: Uuid,
         operation_kind: &str,
         canonical_arguments_digest: &str,
         target: &str,
         session_id: &str,
+        scope: ApprovalScope,
         expiry_utc: DateTime<Utc>,
         operator_id: &str,
+        issued_at: DateTime<Utc>,
     ) -> Result<String, CoreError> {
         let expiry_str = expiry_utc.to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let issued_str = issued_at.to_rfc3339_opts(SecondsFormat::Nanos, true);
         canonical_json_sha256(&(
+            ticket_id.to_string(),
+            request_id.to_string(),
             operation_kind,
             canonical_arguments_digest,
             target,
             session_id,
+            scope,
             expiry_str,
             operator_id,
+            issued_str,
         ))
     }
 
     /// Recomputes and verifies `binding_sha256` against the ticket's bound fields.
     pub fn verify_integrity(&self) -> Result<(), CoreError> {
         let expected = Self::compute_binding_sha256(
+            self.ticket_id,
+            self.request_id,
             &self.operation_kind,
             &self.canonical_arguments_digest,
             &self.target,
             &self.session_id,
+            self.scope,
             self.expiry_utc,
             &self.operator_id,
+            self.issued_at,
         )?;
         if self.binding_sha256 != expected {
             return Err(CoreError::IntegrityMismatch {

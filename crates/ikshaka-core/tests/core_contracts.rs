@@ -288,9 +288,12 @@ fn approval_ticket_enforces_exact_parameter_binding_expiry_and_revocation() {
         Err(CoreError::ApprovalExpired)
     ));
 
-    // Revoked ticket must fail closed.
+    // Revoked ticket must fail verify_binding closed while preserving verify_integrity.
     let mut revoked = ticket.clone();
     revoked.revoked = true;
+    revoked
+        .verify_integrity()
+        .expect("revoked flag stays excluded from binding digest");
     assert!(matches!(
         revoked.verify_binding(&request, now),
         Err(CoreError::ApprovalDenied { .. })
@@ -299,28 +302,80 @@ fn approval_ticket_enforces_exact_parameter_binding_expiry_and_revocation() {
     // Standalone verify_integrity succeeds for intact tickets and fails on tampering.
     ticket.verify_integrity().expect("intact ticket verifies");
 
-    // Tampered binding digest or operator_id must fail integrity verification.
+    // JSON roundtrip preserves binding integrity.
+    let ticket_json = serde_json::to_string(&ticket).expect("serialize ticket");
+    let decoded_ticket: ApprovalTicket =
+        serde_json::from_str(&ticket_json).expect("deserialize ticket");
+    decoded_ticket
+        .verify_integrity()
+        .expect("roundtrip ticket integrity verifies");
+    decoded_ticket
+        .verify_binding(&request, now + TimeDelta::seconds(30))
+        .expect("roundtrip ticket binding verifies");
+
+    // AllowScopedSession ticket remains valid across subsequent requests in the same session.
+    let scoped_ticket = ApprovalTicket::issue(
+        &request,
+        ApprovalScope::AllowScopedSession { ttl_secs: 300 },
+        now + TimeDelta::minutes(5),
+        "operator-alice",
+        now,
+    )
+    .expect("issue scoped ticket");
+    let follow_up_req = ApprovalRequest::new(
+        "containment.block_ip",
+        serde_json::json!({"ip": "203.0.113.42", "ttl_secs": 900}),
+        "203.0.113.42",
+        "session-01",
+        BlastRadiusTier::LowReversible,
+        "Remove nftables rule after 900s",
+        SecurityProfile::Flexible,
+        now + TimeDelta::seconds(10),
+        now + TimeDelta::minutes(5),
+    )
+    .expect("valid follow-up request");
+    assert_ne!(scoped_ticket.request_id, follow_up_req.request_id);
+    scoped_ticket
+        .verify_binding(&follow_up_req, now + TimeDelta::seconds(15))
+        .expect("scoped session ticket must verify across distinct request_id in same session");
+
+    // Tampering ticket_id, request_id, scope, issued_at, binding_sha256, or operator_id must fail.
+    let mut tampered_ticket_id = ticket.clone();
+    tampered_ticket_id.ticket_id = Uuid::now_v7();
+    let mut tampered_request_id = ticket.clone();
+    tampered_request_id.request_id = Uuid::now_v7();
+    let mut tampered_scope = ticket.clone();
+    tampered_scope.scope = ApprovalScope::AllowScopedSession { ttl_secs: 900 };
+    let mut tampered_issued_at = ticket.clone();
+    tampered_issued_at.issued_at = now + TimeDelta::seconds(1);
     let mut tampered_digest = ticket.clone();
     tampered_digest.binding_sha256 = "f".repeat(64);
-    assert!(matches!(
-        tampered_digest.verify_integrity(),
-        Err(CoreError::IntegrityMismatch { .. })
-    ));
-    assert!(matches!(
-        tampered_digest.verify_binding(&request, now),
-        Err(CoreError::IntegrityMismatch { .. })
-    ));
-
     let mut tampered_op = ticket;
     tampered_op.operator_id = "mallory".to_owned();
-    assert!(matches!(
-        tampered_op.verify_integrity(),
-        Err(CoreError::IntegrityMismatch { .. })
-    ));
-    assert!(matches!(
-        tampered_op.verify_binding(&request, now),
-        Err(CoreError::IntegrityMismatch { .. })
-    ));
+
+    for (field, tampered) in [
+        ("ticket_id", tampered_ticket_id),
+        ("request_id", tampered_request_id),
+        ("scope", tampered_scope),
+        ("issued_at", tampered_issued_at),
+        ("binding_sha256", tampered_digest),
+        ("operator_id", tampered_op),
+    ] {
+        assert!(
+            matches!(
+                tampered.verify_integrity(),
+                Err(CoreError::IntegrityMismatch { .. })
+            ),
+            "tampered {field} must fail verify_integrity"
+        );
+        assert!(
+            matches!(
+                tampered.verify_binding(&request, now),
+                Err(CoreError::IntegrityMismatch { .. })
+            ),
+            "tampered {field} must fail verify_binding"
+        );
+    }
 }
 
 #[test]
@@ -330,27 +385,41 @@ fn validate_human_operator_id_and_watchlist_canonical_arguments_enforce_contract
             .unwrap_or_else(|e| panic!("valid human `{valid}` failed: {e}"));
     }
 
-    for blank in ["", "   ", "\t\n"] {
+    for blank in [
+        "",
+        "   ",
+        "\t\n",
+        "alice\x1b[31m",
+        "alice\nspoof",
+        "alice\0",
+        " alice",
+        "alice ",
+        "alice bob",
+    ] {
         assert!(
             matches!(
                 validate_human_operator_id(blank),
                 Err(CoreError::Validation { ref field, .. }) if field == "operator_id"
             ),
-            "blank operator_id `{blank:?}` must fail with Validation"
+            "blank/control/whitespace operator_id `{blank:?}` must fail with Validation"
         );
     }
 
     for non_human in [
         "system",
+        "system\0",
         "hermes",
         "hermes-agent",
+        "hermes local",
         "agent",
+        "agent 1",
         "mcp",
         "stage1",
         "stage2",
         "stage1-agent",
         "stage2-agent",
         "policy:autonomous",
+        "policy autonomous",
         "POLICY:autonomous",
         "Agent:helper",
         "HERMES:local",
