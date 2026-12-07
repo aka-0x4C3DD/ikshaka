@@ -21,11 +21,11 @@
 
 ## Implementation Phases (Phase 0 – Phase 7)
 
-> **Note:** Phase 0 implementation (`feat/phase-0-foundation`) is complete and verified locally (`cargo fmt`, `clippy -D warnings`, `26/26` default + `27/27` `tier-privileged` tests, `cargo deny check`), queued for remote GitHub Actions CI verification and `/teamwork` audit before phase sign-off. Phases 1–7 remain `DEFERRED / NOT STARTED`.
+> **Note:** Phase 0 implementation (`feat/phase-0-foundation`) passed local verification (`cargo fmt`, `clippy -D warnings`, `26/26` default + `27/27` `tier-privileged` + `26/26` `tier-live-byo` tests, `cargo deny check`) and remote GitHub Actions CI run `47761028380` (`399b3ee`, 100% green across Linux/macOS/Windows Tier 1, Tier 2, `cargo-deny`, lint, and OBS packaging), ready for `/swarm` `@verifier` and `/teamwork` audit before phase sign-off. Phases 1–7 remain `DEFERRED / NOT STARTED`.
 
 | Phase | Target Scope | Status |
 |---|---|---|
-| **Phase 0** | Workspace Skeleton (`Cargo.toml`, `deny.toml`), `ikshaka-core` (15 ports), `ikshaka-bus`, `ikshaka-storage` (lean core + BYO sinks + optional features), `ikshaka-policy` (`Strict`/`Balanced`/`Flexible`, `KillSwitch`, R3 scrubber) | `LOCAL VERIFIED — CI PENDING (feat/phase-0-foundation)` |
+| **Phase 0** | Workspace Skeleton (`Cargo.toml`, `deny.toml`), `ikshaka-core` (15 ports), `ikshaka-bus`, `ikshaka-storage` (lean core + BYO sinks + optional features), `ikshaka-policy` (`Strict`/`Balanced`/`Flexible`, `KillSwitch`, R3 scrubber) | `CI GREEN (47761028380 @ 399b3ee) — AUDIT PENDING (feat/phase-0-foundation)` |
 | **Phase 1** | `ikshaka-ingest` (Velociraptor, Suricata, Zeek, OTLP + declarative TOML JSONL/Syslog/Webhook/OCSF-ECS & `0600` UDS) | `DEFERRED / NOT STARTED` |
 | **Phase 2** | Stage 1 (`ikshaka-graph` + `ikshaka-triage` pure-Rust BYO `POST /v1/systemone` System-1 client) | `DEFERRED / NOT STARTED` |
 | **Phase 3** | Stage 2 (`ikshaka-sandbox`, `ikshaka-extensions` quarantine→pin→rollback, `ikshaka-investigate` 3-transport BYO Hermes + `ikshaka-mcp`, `ikshaka-chatboard` RSS) | `DEFERRED / NOT STARTED` |
