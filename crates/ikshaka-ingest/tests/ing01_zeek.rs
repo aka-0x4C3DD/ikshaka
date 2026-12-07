@@ -13,6 +13,7 @@ use ikshaka_core::{
     SourceKind, TelemetrySource,
 };
 use ikshaka_ingest::IngestError;
+#[cfg(unix)]
 use ikshaka_ingest::pcap_util::{read_pcap_file, verify_packet_checksums};
 use ikshaka_ingest::rate_limit::RateLimitConfig;
 use ikshaka_ingest::tls::{
@@ -52,6 +53,7 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[cfg(unix)]
 fn crate_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -996,6 +998,43 @@ async fn zeek_pcap_replay_c2_beacon_dns_http() {
     assert!(dir.path().join("dns.log").is_file(), "dns.log missing");
     assert!(dir.path().join("http.log").is_file(), "http.log missing");
 
+    let conn_raw = fs::read_to_string(dir.path().join("conn.log")).expect("read conn.log");
+    let dns_raw = fs::read_to_string(dir.path().join("dns.log")).expect("read dns.log");
+    let http_raw = fs::read_to_string(dir.path().join("http.log")).expect("read http.log");
+
+    let mut expected_lines = 0usize;
+    let mut generated_logs = Vec::new();
+    for entry in fs::read_dir(dir.path()).expect("read zeek output dir") {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.extension().and_then(|e| e.to_str()) != Some("log")
+            || matches!(
+                name,
+                "packet_filter.log"
+                    | "loaded_scripts.log"
+                    | "capture_loss.log"
+                    | "stats.log"
+                    | "reporter.log"
+                    | "telemetry.log"
+                    | "stderr.log"
+                    | "stdout.log"
+            )
+        {
+            continue;
+        }
+        let body = fs::read_to_string(&path).expect("read generated zeek log");
+        let line_count = body.lines().filter(|l| !l.trim().is_empty()).count();
+        expected_lines += line_count;
+        generated_logs.push(format!("{name}:{line_count}"));
+    }
+    assert!(
+        expected_lines >= 4,
+        "expected >=4 eligible Zeek JSON lines across conn/dns/http logs, got {expected_lines} ({generated_logs:?})"
+    );
+
     let vault = Arc::new(
         FsArtifactVault::open(VaultConfig::new(dir.path().join("vault"), 2 * 1024 * 1024))
             .expect("open vault"),
@@ -1010,11 +1049,40 @@ async fn zeek_pcap_replay_c2_beacon_dns_http() {
     src.start()
         .await
         .expect("start ZeekSource on zeek -r output");
-    let events = poll_until_count(&src, 4, Duration::from_secs(3)).await;
+
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        match src.poll_batch(64).await {
+            Ok(batch) if !batch.is_empty() => events.extend(batch),
+            Ok(_) => {
+                let has_dns = events.iter().any(|e| {
+                    e.entities.iter().any(|ent| {
+                        ent.kind == EntityKind::Domain && ent.id == "beacon.badactor.invalid"
+                    })
+                });
+                let has_http = events.iter().any(|e| {
+                    e.entities.iter().any(|ent| {
+                        ent.kind == EntityKind::Domain && ent.id == "c2.badactor.invalid"
+                    })
+                });
+                if events.len() >= expected_lines && has_dns && has_http {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(CoreError::BackendUnavailable(_)) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(err) => panic!("unexpected poll_batch error: {err}"),
+        }
+    }
+
     assert!(
-        events.len() >= 4,
-        "expected conn/dns/http events from zeek -r replay, got {}",
-        events.len()
+        events.len() >= expected_lines,
+        "expected all {expected_lines} events ({generated_logs:?}) from zeek -r replay, got {} (rejected={})",
+        events.len(),
+        src.rejected_line_count()
     );
     for env in &events {
         assert_eq!(env.schema_version, 1);
@@ -1028,7 +1096,7 @@ async fn zeek_pcap_replay_c2_beacon_dns_http() {
                 .iter()
                 .any(|ent| ent.kind == EntityKind::Domain && ent.id == "beacon.badactor.invalid")
         }),
-        "expected DNS domain beacon.badactor.invalid from zeek -r dns.log"
+        "expected DNS domain beacon.badactor.invalid from zeek -r dns.log; dns.log={dns_raw}"
     );
     assert!(
         events.iter().any(|e| {
@@ -1036,7 +1104,8 @@ async fn zeek_pcap_replay_c2_beacon_dns_http() {
                 .iter()
                 .any(|ent| ent.kind == EntityKind::Domain && ent.id == "c2.badactor.invalid")
         }),
-        "expected HTTP host domain c2.badactor.invalid from zeek -r http.log"
+        "expected HTTP host domain c2.badactor.invalid from zeek -r http.log (events={}, expected_lines={expected_lines}, logs={generated_logs:?}); http.log={http_raw}; conn.log={conn_raw}",
+        events.len()
     );
     src.stop().await;
 }
