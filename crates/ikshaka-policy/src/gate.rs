@@ -567,6 +567,23 @@ impl ContainmentCoordinator {
                     .to_owned(),
             });
         }
+        if let Some(ttl_val) = request.canonical_arguments.get("ttl_secs")
+            && !ttl_val.is_null()
+        {
+            let Some(req_ttl) = ttl_val.as_u64() else {
+                return Err(CoreError::TicketMismatch {
+                    reason: "ApprovalRequest ttl_secs must be an unsigned integer".to_owned(),
+                });
+            };
+            if intent.ttl_secs != Some(req_ttl) {
+                return Err(CoreError::TicketMismatch {
+                    reason: format!(
+                        "ContainmentIntent ttl_secs ({:?}) does not match ApprovalRequest ttl_secs ({req_ttl})",
+                        intent.ttl_secs
+                    ),
+                });
+            }
+        }
         if intent.rollback_token.trim().is_empty() {
             return Err(CoreError::Validation {
                 field: "rollback_token".to_owned(),
