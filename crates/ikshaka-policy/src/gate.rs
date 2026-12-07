@@ -2,63 +2,22 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use ikshaka_core::{
     ApprovalGate, ApprovalRequest, ApprovalScope, ApprovalTicket, BoxFuture, ContainmentActuator,
     ContainmentIntent, ContainmentOutcome, ContainmentReceipt, CoreError, HaltSignal, KillSwitch,
-    KillTriggerSource, SecurityProfile,
+    KillTriggerSource, SecurityProfile, validate_human_operator_id,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::profile::{ActionPolicyContext, PolicyDecision, ProtectedAssets, SecurityProfileEngine};
+use crate::profile::{
+    ActionPolicyContext, PolicyDecision, ProtectedAssets, RuntimePolicyAttestation,
+    SecurityProfileEngine,
+};
 
-const NON_HUMAN_CALLER_PREFIXES: &[&str] = &[
-    "stage1",
-    "stage2",
-    "hermes",
-    "agent",
-    "system",
-    "daemon",
-    "ikshakad",
-    "policy",
-    "bot",
-    "mcp",
-    "auto",
-    "autonomous",
-    "llm",
-    "model",
-    "cron",
-    "skill",
-    "rss",
-    "extension",
-    "ai",
-];
-
-/// Validates that an operator identifier represents a human operator rather than an automated agent.
-pub fn validate_human_operator_id(operator_id: &str) -> Result<(), CoreError> {
-    let trimmed = operator_id.trim();
-    if trimmed.is_empty() {
-        return Err(CoreError::Validation {
-            field: "operator_id".to_owned(),
-            reason: "human operator_id must not be empty".to_owned(),
-        });
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    for prefix in NON_HUMAN_CALLER_PREFIXES {
-        if lower == *prefix
-            || lower
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with(['-', '_', ':', '/', '.']))
-        {
-            return Err(CoreError::PolicyViolation {
-                rule: "kill_switch.human_caller_required".to_owned(),
-                reason: format!("non-human caller `{trimmed}` cannot authorize or reset policy"),
-            });
-        }
-    }
-    Ok(())
-}
+const AUTONOMOUS_POLICY_OPERATOR_ID: &str = "policy:autonomous";
+const DEFAULT_EXTERNAL_REVOCATION_TTL_SECS: i64 = 86_400;
 
 /// Lock-free `AtomicBool` (`SeqCst`) kill switch with un-sheddable broadcast `HaltSignal`.
 pub struct AtomicKillSwitch {
@@ -174,8 +133,8 @@ impl KillSwitch for AtomicKillSwitch {
 #[derive(Default)]
 struct TicketLedger {
     issued: HashMap<Uuid, ApprovalTicket>,
-    revoked: HashSet<Uuid>,
-    consumed_once: HashSet<Uuid>,
+    revoked: HashMap<Uuid, DateTime<Utc>>,
+    consumed_once: HashMap<Uuid, DateTime<Utc>>,
     scoped_sessions: Vec<ApprovalTicket>,
     invalidated_at_or_before: Option<DateTime<Utc>>,
 }
@@ -188,15 +147,22 @@ impl TicketLedger {
         for ticket in self.issued.values_mut() {
             if ticket.issued_at <= ts {
                 ticket.revoked = true;
-                self.revoked.insert(ticket.ticket_id);
+                self.revoked.insert(ticket.ticket_id, ticket.expiry_utc);
             }
         }
         for ticket in &mut self.scoped_sessions {
             if ticket.issued_at <= ts {
                 ticket.revoked = true;
-                self.revoked.insert(ticket.ticket_id);
+                self.revoked.insert(ticket.ticket_id, ticket.expiry_utc);
             }
         }
+    }
+
+    fn prune_expired(&mut self, now: DateTime<Utc>) {
+        self.issued.retain(|_, t| t.expiry_utc >= now);
+        self.scoped_sessions.retain(|t| t.expiry_utc >= now);
+        self.revoked.retain(|_, exp| *exp >= now);
+        self.consumed_once.retain(|_, exp| *exp >= now);
     }
 }
 
@@ -239,6 +205,28 @@ impl PolicyApprovalGate {
         Ok(())
     }
 
+    /// Returns `(issued, revoked, consumed_once, scoped_sessions)` ledger sizes.
+    pub fn ledger_counts(&self) -> (usize, usize, usize, usize) {
+        self.ledger
+            .read()
+            .map(|l| {
+                (
+                    l.issued.len(),
+                    l.revoked.len(),
+                    l.consumed_once.len(),
+                    l.scoped_sessions.len(),
+                )
+            })
+            .unwrap_or((0, 0, 0, 0))
+    }
+
+    /// Prunes expired tickets and revocation/consumption tombstones as of `now`.
+    pub fn prune_expired_at(&self, now: DateTime<Utc>) {
+        if let Ok(mut ledger) = self.ledger.write() {
+            ledger.prune_expired(now);
+        }
+    }
+
     /// Synchronizes kill-switch state and permanently invalidates tickets issued prior to any halt.
     pub fn sync_kill_switch(&self) -> Result<(), CoreError> {
         let last = self.kill_switch.last_signal();
@@ -248,11 +236,99 @@ impl PolicyApprovalGate {
                 .write()
                 .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
             ledger.invalidate_before(sig.triggered_at);
+            ledger.prune_expired(Utc::now());
         }
         if self.kill_switch.is_tripped() {
             return Err(CoreError::KillSwitchActive);
         }
         Ok(())
+    }
+
+    /// Evaluates an `ApprovalRequest` with Rust-verified `RuntimePolicyAttestation`.
+    pub async fn evaluate_with_attestation(
+        &self,
+        request: &ApprovalRequest,
+        attestation: &RuntimePolicyAttestation,
+    ) -> Result<Option<ApprovalTicket>, CoreError> {
+        let ctx = ActionPolicyContext::from_approval_request(request).with_attestation(attestation);
+        self.evaluate_with_ctx(request, ctx)
+    }
+
+    fn evaluate_with_ctx(
+        &self,
+        request: &ApprovalRequest,
+        ctx: ActionPolicyContext,
+    ) -> Result<Option<ApprovalTicket>, CoreError> {
+        self.sync_kill_switch()?;
+        let now = Utc::now();
+        if now > request.expires_at {
+            return Err(CoreError::ApprovalExpired);
+        }
+
+        let active = self.active_profile();
+        if is_weaker_profile(request.active_profile, active) {
+            return Err(CoreError::PolicyViolation {
+                rule: "policy.profile_downgrade".to_owned(),
+                reason: format!(
+                    "request profile {:?} cannot weaken active profile {active:?}",
+                    request.active_profile
+                ),
+            });
+        }
+
+        let protected = self
+            .protected_assets
+            .read()
+            .map_err(|_| CoreError::Internal("protected assets lock poisoned".to_owned()))?
+            .clone();
+        let engine = SecurityProfileEngine::new(active, protected);
+
+        match engine.evaluate(&ctx) {
+            PolicyDecision::AllowAutonomous { scope, .. } => {
+                let ticket = ApprovalTicket::issue(
+                    request,
+                    scope,
+                    request.expires_at,
+                    AUTONOMOUS_POLICY_OPERATOR_ID,
+                    now,
+                )?;
+                let mut ledger = self
+                    .ledger
+                    .write()
+                    .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
+                ledger.prune_expired(now);
+                ledger.issued.insert(ticket.ticket_id, ticket.clone());
+                Ok(Some(ticket))
+            }
+            PolicyDecision::RequireHumanApproval { allowed_scopes, .. } => {
+                if allowed_scopes
+                    .iter()
+                    .any(|s| matches!(s, ApprovalScope::AllowScopedSession { .. }))
+                {
+                    let candidate = {
+                        let ledger = self
+                            .ledger
+                            .read()
+                            .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
+                        ledger
+                            .scoped_sessions
+                            .iter()
+                            .rev()
+                            .find(|t| t.verify_binding(request, now).is_ok())
+                            .cloned()
+                    };
+                    if let Some(t) = candidate
+                        && self.verify_ticket_sync(request, &t).is_ok()
+                    {
+                        return Ok(Some(t));
+                    }
+                }
+                Ok(None)
+            }
+            PolicyDecision::Deny { rule, reason } => {
+                Err(CoreError::PolicyViolation { rule, reason })
+            }
+        }
     }
 
     /// Issues a human-signed `ApprovalTicket` bound to `(op, args_digest, target, session, expiry, operator)`.
@@ -316,6 +392,7 @@ impl PolicyApprovalGate {
             .ledger
             .write()
             .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
+        ledger.prune_expired(now);
         ledger.issued.insert(ticket.ticket_id, ticket.clone());
         if matches!(scope, ApprovalScope::AllowScopedSession { .. }) {
             ledger.scoped_sessions.push(ticket.clone());
@@ -323,8 +400,8 @@ impl PolicyApprovalGate {
         Ok(ticket)
     }
 
-    /// Verifies a ticket and atomically consumes single-use `AllowOnce` tickets to prevent replay.
-    pub async fn consume_ticket(
+    /// Synchronously verifies a ticket and atomically consumes `AllowOnce` tickets to prevent replay.
+    pub fn consume_ticket_sync(
         &self,
         request: &ApprovalRequest,
         ticket: &ApprovalTicket,
@@ -335,13 +412,27 @@ impl PolicyApprovalGate {
                 .ledger
                 .write()
                 .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
-            if !ledger.consumed_once.insert(ticket.ticket_id) {
+            let now = Utc::now();
+            ledger.prune_expired(now);
+            if ledger.consumed_once.contains_key(&ticket.ticket_id) {
                 return Err(CoreError::ApprovalDenied {
                     reason: "AllowOnce approval ticket has already been consumed".to_owned(),
                 });
             }
+            ledger
+                .consumed_once
+                .insert(ticket.ticket_id, ticket.expiry_utc);
         }
         Ok(())
+    }
+
+    /// Verifies a ticket and atomically consumes single-use `AllowOnce` tickets to prevent replay.
+    pub async fn consume_ticket(
+        &self,
+        request: &ApprovalRequest,
+        ticket: &ApprovalTicket,
+    ) -> Result<(), CoreError> {
+        self.consume_ticket_sync(request, ticket)
     }
 
     fn verify_ticket_sync(
@@ -359,18 +450,23 @@ impl PolicyApprovalGate {
             });
         }
 
+        let is_autonomous = ticket.operator_id == AUTONOMOUS_POLICY_OPERATOR_ID;
+        if !is_autonomous {
+            validate_human_operator_id(&ticket.operator_id)?;
+        }
+
         let now = Utc::now();
         {
             let ledger = self
                 .ledger
                 .read()
                 .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
-            if ledger.revoked.contains(&ticket.ticket_id) {
+            if ledger.revoked.contains_key(&ticket.ticket_id) {
                 return Err(CoreError::ApprovalDenied {
                     reason: "approval ticket has been revoked".to_owned(),
                 });
             }
-            if ledger.consumed_once.contains(&ticket.ticket_id) {
+            if ledger.consumed_once.contains_key(&ticket.ticket_id) {
                 return Err(CoreError::ApprovalDenied {
                     reason: "AllowOnce approval ticket has already been consumed".to_owned(),
                 });
@@ -381,6 +477,17 @@ impl PolicyApprovalGate {
             {
                 return Err(CoreError::ApprovalDenied {
                     reason: "approval ticket invalidated by KillSwitch".to_owned(),
+                });
+            }
+            if is_autonomous
+                && !ledger
+                    .issued
+                    .get(&ticket.ticket_id)
+                    .is_some_and(|t| !t.revoked && t.binding_sha256 == ticket.binding_sha256)
+            {
+                return Err(CoreError::ApprovalDenied {
+                    reason: "autonomous policy ticket missing from gate ledger or forged"
+                        .to_owned(),
                 });
             }
         }
@@ -419,82 +526,8 @@ impl ApprovalGate for PolicyApprovalGate {
         request: &'a ApprovalRequest,
     ) -> BoxFuture<'a, Result<Option<ApprovalTicket>, CoreError>> {
         Box::pin(async move {
-            self.sync_kill_switch()?;
-            let now = Utc::now();
-            if now > request.expires_at {
-                return Err(CoreError::ApprovalExpired);
-            }
-
-            let active = self.active_profile();
-            if is_weaker_profile(request.active_profile, active) {
-                return Err(CoreError::PolicyViolation {
-                    rule: "policy.profile_downgrade".to_owned(),
-                    reason: format!(
-                        "request profile {:?} cannot weaken active profile {active:?}",
-                        request.active_profile
-                    ),
-                });
-            }
-
             let ctx = ActionPolicyContext::from_approval_request(request);
-            let protected = self
-                .protected_assets
-                .read()
-                .map_err(|_| CoreError::Internal("protected assets lock poisoned".to_owned()))?
-                .clone();
-            let engine = SecurityProfileEngine::new(active, protected);
-
-            match engine.evaluate(&ctx) {
-                PolicyDecision::AllowAutonomous { scope, .. } => {
-                    let ticket = ApprovalTicket::issue(
-                        request,
-                        scope,
-                        request.expires_at,
-                        "policy:autonomous",
-                        now,
-                    )?;
-                    let mut ledger = self
-                        .ledger
-                        .write()
-                        .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
-                    ledger.issued.insert(ticket.ticket_id, ticket.clone());
-                    Ok(Some(ticket))
-                }
-                PolicyDecision::AllowByScopedTicket { ticket_id } => {
-                    let ledger = self
-                        .ledger
-                        .read()
-                        .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
-                    Ok(ledger.issued.get(&ticket_id).cloned())
-                }
-                PolicyDecision::RequireHumanApproval { allowed_scopes, .. } => {
-                    if allowed_scopes
-                        .iter()
-                        .any(|s| matches!(s, ApprovalScope::AllowScopedSession { .. }))
-                    {
-                        let candidate = {
-                            let ledger = self.ledger.read().map_err(|_| {
-                                CoreError::Internal("ledger lock poisoned".to_owned())
-                            })?;
-                            ledger
-                                .scoped_sessions
-                                .iter()
-                                .rev()
-                                .find(|t| t.verify_binding(request, now).is_ok())
-                                .cloned()
-                        };
-                        if let Some(t) = candidate
-                            && self.verify_ticket_sync(request, &t).is_ok()
-                        {
-                            return Ok(Some(t));
-                        }
-                    }
-                    Ok(None)
-                }
-                PolicyDecision::Deny { rule, reason } => {
-                    Err(CoreError::PolicyViolation { rule, reason })
-                }
-            }
+            self.evaluate_with_ctx(request, ctx)
         })
     }
 
@@ -508,11 +541,27 @@ impl ApprovalGate for PolicyApprovalGate {
 
     fn revoke_ticket(&self, ticket_id: Uuid) -> BoxFuture<'_, Result<(), CoreError>> {
         Box::pin(async move {
+            let now = Utc::now();
             let mut ledger = self
                 .ledger
                 .write()
                 .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
-            ledger.revoked.insert(ticket_id);
+            let mut expiry = ledger
+                .issued
+                .get(&ticket_id)
+                .map(|t| t.expiry_utc)
+                .or_else(|| {
+                    ledger
+                        .scoped_sessions
+                        .iter()
+                        .find(|t| t.ticket_id == ticket_id)
+                        .map(|t| t.expiry_utc)
+                })
+                .unwrap_or_else(|| now + TimeDelta::seconds(DEFAULT_EXTERNAL_REVOCATION_TTL_SECS));
+            if expiry < now {
+                expiry = now;
+            }
+            ledger.revoked.insert(ticket_id, expiry);
             if let Some(t) = ledger.issued.get_mut(&ticket_id) {
                 t.revoked = true;
             }
@@ -521,6 +570,7 @@ impl ApprovalGate for PolicyApprovalGate {
                     t.revoked = true;
                 }
             }
+            ledger.prune_expired(now);
             Ok(())
         })
     }
@@ -551,8 +601,8 @@ impl ContainmentCoordinator {
         Self { gate, kill_switch }
     }
 
-    /// Executes `dry_run_healthcheck` -> `apply` with exact ticket verification and automatic
-    /// `rollback_or_compensate` if `KillSwitch` fires mid-flight.
+    /// Executes `dry_run_healthcheck` -> `apply` with exact ticket/TTL/parameter binding
+    /// and automatic `rollback_or_compensate` if `KillSwitch` fires mid-flight.
     pub async fn execute_containment(
         &self,
         actuator: &dyn ContainmentActuator,
@@ -560,30 +610,21 @@ impl ContainmentCoordinator {
         request: &ApprovalRequest,
         ticket: Option<&ApprovalTicket>,
     ) -> Result<ContainmentReceipt, CoreError> {
+        self.execute_containment_with_attestation(actuator, intent, request, ticket, None)
+            .await
+    }
+
+    /// Executes `dry_run_healthcheck` -> `apply` using optional Rust-verified `RuntimePolicyAttestation`.
+    pub async fn execute_containment_with_attestation(
+        &self,
+        actuator: &dyn ContainmentActuator,
+        intent: &ContainmentIntent,
+        request: &ApprovalRequest,
+        ticket: Option<&ApprovalTicket>,
+        attestation: Option<&RuntimePolicyAttestation>,
+    ) -> Result<ContainmentReceipt, CoreError> {
         self.gate.sync_kill_switch()?;
-        if intent.operation_kind != request.operation_kind || intent.target != request.target {
-            return Err(CoreError::TicketMismatch {
-                reason: "ContainmentIntent operation/target does not match ApprovalRequest"
-                    .to_owned(),
-            });
-        }
-        if let Some(ttl_val) = request.canonical_arguments.get("ttl_secs")
-            && !ttl_val.is_null()
-        {
-            let Some(req_ttl) = ttl_val.as_u64() else {
-                return Err(CoreError::TicketMismatch {
-                    reason: "ApprovalRequest ttl_secs must be an unsigned integer".to_owned(),
-                });
-            };
-            if intent.ttl_secs != Some(req_ttl) {
-                return Err(CoreError::TicketMismatch {
-                    reason: format!(
-                        "ContainmentIntent ttl_secs ({:?}) does not match ApprovalRequest ttl_secs ({req_ttl})",
-                        intent.ttl_secs
-                    ),
-                });
-            }
-        }
+        verify_intent_binding(intent, request)?;
         if intent.rollback_token.trim().is_empty() {
             return Err(CoreError::Validation {
                 field: "rollback_token".to_owned(),
@@ -597,14 +638,24 @@ impl ContainmentCoordinator {
                 t.clone()
             }
             None => {
-                self.gate
-                    .evaluate(request)
-                    .await?
-                    .ok_or_else(|| CoreError::ApprovalDenied {
-                        reason: "human approval ticket required before containment".to_owned(),
-                    })?
+                let evaluated = match attestation {
+                    Some(att) => self.gate.evaluate_with_attestation(request, att).await?,
+                    None => self.gate.evaluate(request).await?,
+                };
+                evaluated.ok_or_else(|| CoreError::ApprovalDenied {
+                    reason: "human approval ticket required before containment".to_owned(),
+                })?
             }
         };
+
+        if let Some(tid) = intent.ticket_id
+            && tid != effective_ticket.ticket_id
+        {
+            return Err(CoreError::TicketMismatch {
+                reason: "ContainmentIntent ticket_id does not match authorized ApprovalTicket"
+                    .to_owned(),
+            });
+        }
 
         let dry_run = actuator.dry_run_healthcheck(intent).await?;
         if dry_run.outcome != ContainmentOutcome::DryRunPassed {
@@ -664,6 +715,95 @@ impl ContainmentCoordinator {
     ) -> Result<ContainmentReceipt, CoreError> {
         actuator.rollback_or_compensate(receipt).await
     }
+}
+
+fn verify_intent_binding(
+    intent: &ContainmentIntent,
+    request: &ApprovalRequest,
+) -> Result<(), CoreError> {
+    if intent.operation_kind != request.operation_kind || intent.target != request.target {
+        return Err(CoreError::TicketMismatch {
+            reason: "ContainmentIntent operation/target does not match ApprovalRequest".to_owned(),
+        });
+    }
+
+    let req_obj =
+        request
+            .canonical_arguments
+            .as_object()
+            .ok_or_else(|| CoreError::TicketMismatch {
+                reason: "ApprovalRequest canonical_arguments must be a JSON object".to_owned(),
+            })?;
+
+    let req_ttl = match req_obj.get("ttl_secs") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(val) => Some(val.as_u64().ok_or_else(|| CoreError::TicketMismatch {
+            reason: "ApprovalRequest ttl_secs must be an unsigned integer".to_owned(),
+        })?),
+    };
+    if intent.ttl_secs != req_ttl {
+        return Err(CoreError::TicketMismatch {
+            reason: format!(
+                "ContainmentIntent ttl_secs ({:?}) does not match ApprovalRequest ttl_secs ({req_ttl:?})",
+                intent.ttl_secs
+            ),
+        });
+    }
+
+    if let Some(params_val) = req_obj.get("parameters") {
+        let params_obj = params_val
+            .as_object()
+            .ok_or_else(|| CoreError::TicketMismatch {
+                reason: "ApprovalRequest canonical_arguments.parameters must be a JSON object"
+                    .to_owned(),
+            })?;
+        if intent.parameters.len() != params_obj.len() {
+            return Err(CoreError::TicketMismatch {
+                reason:
+                    "ContainmentIntent parameters count differs from ApprovalRequest.parameters"
+                        .to_owned(),
+            });
+        }
+        for (k, v) in &intent.parameters {
+            if params_obj.get(k).and_then(|pv| pv.as_str()) != Some(v.as_str()) {
+                return Err(CoreError::TicketMismatch {
+                    reason: format!(
+                        "ContainmentIntent parameter `{k}` does not match ApprovalRequest"
+                    ),
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    for (k, v) in &intent.parameters {
+        if req_obj.get(k).and_then(|rv| rv.as_str()) != Some(v.as_str()) {
+            return Err(CoreError::TicketMismatch {
+                reason: format!("ContainmentIntent parameter `{k}` does not match ApprovalRequest"),
+            });
+        }
+    }
+    for (k, rv) in req_obj {
+        if k == "ttl_secs" {
+            continue;
+        }
+        let is_target_echo = matches!(k.as_str(), "target" | "ip" | "host")
+            && rv.as_str() == Some(request.target.as_str());
+        if is_target_echo {
+            continue;
+        }
+        if rv
+            .as_str()
+            .is_none_or(|s| intent.parameters.get(k).map(String::as_str) != Some(s))
+        {
+            return Err(CoreError::TicketMismatch {
+                reason: format!(
+                    "ApprovalRequest argument `{k}` missing or mismatched in ContainmentIntent"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn aborted_receipt(
