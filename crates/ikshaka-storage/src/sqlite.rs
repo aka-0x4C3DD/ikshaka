@@ -738,6 +738,17 @@ fn verify_watchlist_ticket(
             reason: "proposal approval_ticket_id mismatch".to_owned(),
         });
     }
+    if !matches!(
+        ticket.operation_kind.to_ascii_lowercase().as_str(),
+        "watchlist.suppress" | "watchlist.whitelist" | "watchlist_suppress" | "watchlist_whitelist"
+    ) {
+        return Err(CoreError::TicketMismatch {
+            reason: format!(
+                "ticket operation_kind `{}` does not authorize watchlist suppression",
+                ticket.operation_kind
+            ),
+        });
+    }
     if ticket.target != proposal.indicator_value {
         return Err(CoreError::TicketMismatch {
             reason: "ticket target does not match watchlist indicator".to_owned(),

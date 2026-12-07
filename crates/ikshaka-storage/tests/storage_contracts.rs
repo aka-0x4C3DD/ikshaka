@@ -121,9 +121,9 @@ fn sample_envelope(severity: Severity) -> EventEnvelope {
     .expect("valid sample event")
 }
 
-fn bound_ticket_for(target: &str, now: DateTime<Utc>) -> ApprovalTicket {
+fn bound_ticket_for_op(operation_kind: &str, target: &str, now: DateTime<Utc>) -> ApprovalTicket {
     let req = ApprovalRequest::new(
-        "watchlist_suppress",
+        operation_kind,
         serde_json::json!({ "target": target }),
         target,
         "sess-storage-test",
@@ -142,6 +142,10 @@ fn bound_ticket_for(target: &str, now: DateTime<Utc>) -> ApprovalTicket {
         now,
     )
     .expect("valid ticket")
+}
+
+fn bound_ticket_for(target: &str, now: DateTime<Utc>) -> ApprovalTicket {
+    bound_ticket_for_op("watchlist_suppress", target, now)
 }
 
 use chrono::DateTime;
@@ -272,6 +276,22 @@ fn sqlite_wal_incidents_and_asymmetric_watchlist_fail_closed() {
         store.apply_watchlist_proposal(&suppress_tampered, Some(&tampered_ticket), now),
         Err(CoreError::IntegrityMismatch { .. })
     ));
+
+    // Tickets issued for unrelated operations (e.g. containment.block_ip, vql.read) must fail closed.
+    for bad_op in ["containment.block_ip", "vql.read"] {
+        let wrong_op_ticket = bound_ticket_for_op(bad_op, "198.51.100.99", now);
+        let suppress_wrong_op = IocWatchlistProposal {
+            approval_ticket_id: Some(wrong_op_ticket.ticket_id),
+            ..unapproved_suppress.clone()
+        };
+        assert!(
+            matches!(
+                store.apply_watchlist_proposal(&suppress_wrong_op, Some(&wrong_op_ticket), now),
+                Err(CoreError::TicketMismatch { .. })
+            ),
+            "operation_kind `{bad_op}` must be rejected for watchlist suppression"
+        );
+    }
 
     // Bound valid ticket authorizes suppression.
     let valid_ticket = bound_ticket_for("198.51.100.99", now);
