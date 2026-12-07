@@ -9,12 +9,13 @@ use std::time::Duration;
 
 use chrono::{TimeDelta, TimeZone, Utc};
 use ikshaka_core::{
-    ActuatorKind, ArtifactVault, ContainmentActuator, ContainmentIntent, ContainmentOutcome,
-    CoreError, EntityKind, QualityFlag, RedactionState, Severity, SourceKind, TelemetrySource,
+    ActuatorKind, ArtifactVault, ContainmentActuator, ContainmentIntent, CoreError, EntityKind,
+    QualityFlag, RedactionState, Severity, SourceKind, TelemetrySource,
 };
 #[cfg(unix)]
 use ikshaka_core::{
-    ApprovalRequest, ApprovalScope, BlastRadiusTier, KillSwitch, KillTriggerSource, SecurityProfile,
+    ApprovalRequest, ApprovalScope, BlastRadiusTier, ContainmentOutcome, KillSwitch,
+    KillTriggerSource, SecurityProfile,
 };
 use ikshaka_ingest::IngestError;
 use ikshaka_ingest::pcap_util::{read_pcap_file, verify_packet_checksums};

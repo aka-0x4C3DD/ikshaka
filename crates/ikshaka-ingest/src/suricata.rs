@@ -994,8 +994,6 @@ impl EveTailState {
                 .unwrap_or(0);
             #[cfg(unix)]
             let saved_ino = store.get_cursor(&state.ino_key(state.epoch))?;
-            #[cfg(not(unix))]
-            let saved_ino: Option<u64> = None;
             let saved_pfx_len = store.get_cursor(&state.pfx_len_key(state.epoch))?;
             let saved_pfx_tag = store.get_cursor(&state.pfx_tag_key(state.epoch))?;
 
