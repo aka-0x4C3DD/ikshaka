@@ -16,7 +16,8 @@ use ikshaka_core::{
     MediaAnalyzer, MediaKind, NetworkTuple, OpenUiComponentKind, OpenUiEffect, OpenUiIr,
     OpenUiNode, OpenUiPipeline, PostProvenance, ProcessContext, QualityFlag, RedactionCounts,
     RedactionState, SecurityProfile, Severity, SourceKind, System1Classifier, TelemetrySource,
-    TriageOutcome, TriageVerdict, WatchlistAction,
+    TriageOutcome, TriageVerdict, WatchlistAction, canonical_json_sha256,
+    validate_human_operator_id,
 };
 use uuid::{Uuid, Version};
 
@@ -212,12 +213,51 @@ fn approval_ticket_enforces_exact_parameter_binding_expiry_and_revocation() {
         .verify_binding(&request, now + TimeDelta::seconds(30))
         .expect("exact match before expiry must succeed");
 
-    // Argument drift must fail closed.
+    // Operation drift must fail closed.
+    let mut drifted_op = request.clone();
+    drifted_op.operation_kind = "containment.kill_process".to_owned();
+    assert!(matches!(
+        ticket.verify_binding(&drifted_op, now),
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    // Argument drift must fail closed (TicketMismatch checked before digest IntegrityMismatch).
     let mut drifted_args = request.clone();
     drifted_args.canonical_arguments_digest = "0".repeat(64);
     assert!(matches!(
         ticket.verify_binding(&drifted_args, now),
         Err(CoreError::TicketMismatch { .. })
+    ));
+
+    // Tampered canonical_arguments retaining the ticket's digest must fail IntegrityMismatch.
+    let mut tampered_req_args = request.clone();
+    tampered_req_args.canonical_arguments =
+        serde_json::json!({"ip": "198.51.100.99", "ttl_secs": 900});
+    assert!(matches!(
+        ticket.verify_binding(&tampered_req_args, now),
+        Err(CoreError::IntegrityMismatch { .. })
+    ));
+    assert!(matches!(
+        ApprovalTicket::issue(
+            &tampered_req_args,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(10),
+            "operator-alice",
+            now,
+        ),
+        Err(CoreError::IntegrityMismatch { .. })
+    ));
+
+    // Issuing against an already-expired request must fail closed with ApprovalExpired.
+    assert!(matches!(
+        ApprovalTicket::issue(
+            &request,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(10),
+            "operator-alice",
+            now + TimeDelta::minutes(6),
+        ),
+        Err(CoreError::ApprovalExpired)
     ));
 
     // Target drift must fail closed.
@@ -236,6 +276,12 @@ fn approval_ticket_enforces_exact_parameter_binding_expiry_and_revocation() {
         Err(CoreError::TicketMismatch { .. })
     ));
 
+    // Expired request must fail closed even when ticket expiry_utc has not elapsed.
+    assert!(matches!(
+        ticket.verify_binding(&request, now + TimeDelta::minutes(6)),
+        Err(CoreError::ApprovalExpired)
+    ));
+
     // Expired ticket must fail closed.
     assert!(matches!(
         ticket.verify_binding(&request, now + TimeDelta::minutes(11)),
@@ -250,9 +296,16 @@ fn approval_ticket_enforces_exact_parameter_binding_expiry_and_revocation() {
         Err(CoreError::ApprovalDenied { .. })
     ));
 
+    // Standalone verify_integrity succeeds for intact tickets and fails on tampering.
+    ticket.verify_integrity().expect("intact ticket verifies");
+
     // Tampered binding digest or operator_id must fail integrity verification.
     let mut tampered_digest = ticket.clone();
     tampered_digest.binding_sha256 = "f".repeat(64);
+    assert!(matches!(
+        tampered_digest.verify_integrity(),
+        Err(CoreError::IntegrityMismatch { .. })
+    ));
     assert!(matches!(
         tampered_digest.verify_binding(&request, now),
         Err(CoreError::IntegrityMismatch { .. })
@@ -261,9 +314,98 @@ fn approval_ticket_enforces_exact_parameter_binding_expiry_and_revocation() {
     let mut tampered_op = ticket;
     tampered_op.operator_id = "mallory".to_owned();
     assert!(matches!(
+        tampered_op.verify_integrity(),
+        Err(CoreError::IntegrityMismatch { .. })
+    ));
+    assert!(matches!(
         tampered_op.verify_binding(&request, now),
         Err(CoreError::IntegrityMismatch { .. })
     ));
+}
+
+#[test]
+fn validate_human_operator_id_and_watchlist_canonical_arguments_enforce_contracts() {
+    for valid in ["operator-alice", "alice", "soc-analyst-1", "j.doe", "aiyan"] {
+        validate_human_operator_id(valid)
+            .unwrap_or_else(|e| panic!("valid human `{valid}` failed: {e}"));
+    }
+
+    for blank in ["", "   ", "\t\n"] {
+        assert!(
+            matches!(
+                validate_human_operator_id(blank),
+                Err(CoreError::Validation { ref field, .. }) if field == "operator_id"
+            ),
+            "blank operator_id `{blank:?}` must fail with Validation"
+        );
+    }
+
+    for non_human in [
+        "system",
+        "hermes",
+        "hermes-agent",
+        "agent",
+        "mcp",
+        "stage1",
+        "stage2",
+        "stage1-agent",
+        "stage2-agent",
+        "policy:autonomous",
+        "POLICY:autonomous",
+        "Agent:helper",
+        "HERMES:local",
+        "Stage1:triage",
+        "Stage2:investigate",
+        "MCP:tool",
+        "daemon",
+        "ikshakad",
+        "bot-1",
+    ] {
+        assert!(
+            matches!(
+                validate_human_operator_id(non_human),
+                Err(CoreError::PolicyViolation { ref rule, .. })
+                    if rule == "kill_switch.human_caller_required"
+            ),
+            "non-human `{non_human}` must fail with PolicyViolation"
+        );
+    }
+
+    let suppression = IocWatchlistProposal {
+        proposal_id: Uuid::now_v7(),
+        proposed_by: PostProvenance::Stage2,
+        action: WatchlistAction::SuppressOrWhitelist,
+        indicator_kind: EntityKind::Ip,
+        indicator_value: "198.51.100.99".to_owned(),
+        ttl_secs: 300,
+        reason: "Verified scanner".to_owned(),
+        approval_ticket_id: None,
+    };
+    let expected = serde_json::json!({
+        "action": "suppress_or_whitelist",
+        "indicator_kind": "ip",
+        "indicator_value": "198.51.100.99",
+        "ttl_secs": 300,
+    });
+    assert_eq!(suppression.canonical_approval_arguments(), expected);
+
+    let base_digest = canonical_json_sha256(&suppression.canonical_approval_arguments()).unwrap();
+    let inflated_ttl = IocWatchlistProposal {
+        ttl_secs: 31_536_000,
+        ..suppression.clone()
+    };
+    assert_ne!(
+        canonical_json_sha256(&inflated_ttl.canonical_approval_arguments()).unwrap(),
+        base_digest
+    );
+    let drifted_kind = IocWatchlistProposal {
+        indicator_kind: EntityKind::Domain,
+        ..suppression
+    };
+    assert_ne!(
+        canonical_json_sha256(&drifted_kind.canonical_approval_arguments()).unwrap(),
+        base_digest
+    );
 }
 
 #[test]

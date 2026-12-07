@@ -22,6 +22,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::redaction::{
     PseudonymKind, SecretScrubber, SessionPseudonymizer, is_internal_ip, merge_counts,
+    try_match_ip_at,
 };
 
 const ENTRY_MANIFEST: &str = "manifest.json";
@@ -296,34 +297,22 @@ pub fn verify_no_residual_leaks(scrubbed: &str) -> Result<(), CoreError> {
             search = &search[pos + prefix.len()..];
         }
     }
-    // Check no unredacted RFC1918/link-local IPv4 literals remain
+    // Check no unredacted internal IPv4 or IPv6 literals remain
     let bytes = scrubbed.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i].is_ascii_digit()
-            && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'.'))
-        {
-            let mut end = i;
-            let mut dots = 0usize;
-            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
-                if bytes[end] == b'.' {
-                    dots += 1;
-                }
-                end += 1;
-            }
-            if dots == 3
-                && let Ok(v4) = scrubbed[i..end].parse::<std::net::Ipv4Addr>()
-                && is_internal_ip(std::net::IpAddr::V4(v4))
-            {
+        if let Some((end, ip)) = try_match_ip_at(scrubbed, i) {
+            if is_internal_ip(ip) {
                 return Err(CoreError::PolicyViolation {
                     rule: "diag_scrubber.residual_ip".to_owned(),
-                    reason: format!("unredacted internal IP `{v4}` survived scrubbing"),
+                    reason: format!("unredacted internal IP `{ip}` survived scrubbing"),
                 });
             }
             i = end.max(i + 1);
             continue;
         }
-        i += 1;
+        let ch = scrubbed[i..].chars().next().unwrap_or('\0');
+        i += ch.len_utf8();
     }
     Ok(())
 }
