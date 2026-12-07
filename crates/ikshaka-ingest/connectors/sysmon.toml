@@ -1,0 +1,62 @@
+name = "sysmon"
+source_kind = "jsonl"
+source_instance_default = "sysmon-windows-01"
+tenant_scope_default = "default"
+timestamp_path = "Event.System.TimeCreated.#attributes.SystemTime"
+timestamp_format = "rfc3339"
+host_id_path = "Event.System.Computer"
+severity_path = "Event.System.Level"
+confidence_default = 0.85
+rule_id_path = "Event.EventData.RuleName"
+mitre_paths = ["Event.EventData.RuleName"]
+
+[severity_map]
+"1" = "critical"
+"2" = "high"
+"3" = "medium"
+"4" = "info"
+"5" = "info"
+critical = "critical"
+error = "high"
+warning = "medium"
+information = "info"
+
+[process_mappings]
+pid_path = "Event.EventData.ProcessId"
+ppid_path = "Event.EventData.ParentProcessId"
+exe_path = "Event.EventData.Image"
+cmdline_path = "Event.EventData.CommandLine"
+uid_path = "Event.EventData.LogonId"
+sha256_path = "Event.EventData.Hashes.SHA256"
+
+[network_mappings]
+src_ip_path = "Event.EventData.SourceIp"
+src_port_path = "Event.EventData.SourcePort"
+dst_ip_path = "Event.EventData.DestinationIp"
+dst_port_path = "Event.EventData.DestinationPort"
+proto_path = "Event.EventData.Protocol"
+flow_id_path = "Event.EventData.ProcessGuid"
+
+[[entity_mappings]]
+path = "Event.System.Computer"
+kind = "host"
+
+[[entity_mappings]]
+path = "Event.EventData.User"
+kind = "user"
+
+[[entity_mappings]]
+path = "Event.EventData.SourceIp"
+kind = "ip"
+
+[[entity_mappings]]
+path = "Event.EventData.DestinationIp"
+kind = "ip"
+
+[[entity_mappings]]
+path = "Event.EventData.DestinationHostname"
+kind = "domain"
+
+[[entity_mappings]]
+path = "Event.EventData.RuleName"
+kind = "rule"

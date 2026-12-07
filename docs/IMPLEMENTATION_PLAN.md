@@ -1,6 +1,6 @@
 # Ikshaka Implementation Plan & Dependency Matrix
 
-**Status:** Phase 0 Implementation Active (2026-12-07)
+**Status:** Phase 1 Implementation Active (`feat/phase-1-ingest`, Phase 0 `DONE @ 95e20c9`, 2026-12-07)
 **Toolchain Floor:** `rustc >= 1.100` (verified local `1.100.1`), `rustup` channel `stable`, `cargo-deny 0.22.3` (MSRV `1.95.0`).
 **Architecture:** 2 headless-compatible Rust binaries (`ikshakad` headless daemon with zero GUI/rendering deps + `ikshaka` CLI/Ratatui TUI with modular OpenUI rendering), 100% BYO Stage 1 (`POST /v1/systemone`) and BYO 3-transport Stage 2 Hermes, and 3 SOC-native zero-mock CI tiers (`Tier 1`, `tier-privileged`, `tier-live-byo`).
 
@@ -8,7 +8,7 @@
 
 ## 1. Verified Toolchain, Crate & CI/CD Dependency Matrix
 
-All versions below were verified directly via `cargo info` and `gh release view` on `2026-12-06` (`serde_json 1.0.157` and `toml 1.2.3` refreshed `2026-12-07`; strictly excluding pre-release defaults such as `rustls 0.24.0-dev.3`, `redis 2.0.0-rc.5`, and placeholder `ratatui-canvas 0.0.0`, and excluding all desktop GUI libraries `iced`, `gtk`, `ashpd`, `reis`, plus duplicate/bloat crates `tantivy` and `sqlx`):
+All versions below were verified directly via `cargo info` and `gh release view` on `2026-12-06` (`serde_json 1.0.157`, `toml 1.2.3`, and Phase 1 `ikshaka-ingest` pins refreshed `2026-12-07`; strictly excluding pre-release defaults such as `rustls 0.24.0-dev.3`, `redis 2.0.0-rc.5`, and placeholder `ratatui-canvas 0.0.0`, and excluding all desktop GUI libraries `iced`, `gtk`, `ashpd`, `reis`, plus duplicate/bloat crates `tantivy` and `sqlx`):
 
 ### 1.1 Core, Concurrency, Crypto, Sandbox & Transport Crates
 
@@ -21,7 +21,7 @@ All versions below were verified directly via `cargo info` and `gh release view`
 | `clap` | `4.6.10` | `MIT OR Apache-2.0` | `1.85` | `derive` for `ikshakad` & `ikshaka` independent CLI subcommands |
 | `uuid` / `chrono` | `1.29.3` / `0.4.45` | `MIT OR Apache-2.0` | `1.89.0` / `1.62.0` | `uuid` `v7` for time-ordered `event_id` |
 | `bytes` | `1.12.2` | `MIT` | `1.57` | Zero-copy frame buffers on event bus |
-| `rustls` | **`0.23.48`** | `Apache-2.0 OR ISC OR MIT` | `1.71` | Explicit stable pin (avoid `0.24.0-dev.3` pre-release) |
+| `rustls` / `tokio-rustls` | **`0.23.48`** / `0.26.6` | `Apache-2.0 OR ISC OR MIT` / `MIT OR Apache-2.0` | `1.71` | Explicit stable `ring` pins (`rustls-pki-types 1.16.0` `PemObject` replacing archived `rustls-pemfile 2.2.0` per `RUSTSEC-2025-0134`, `rcgen 0.14.12`; avoid `0.24.0-dev.3`) |
 | `sha2` / `zeroize` / `zstd` | `0.11.3` / `1.9.2` / `0.14.5` | `MIT OR Apache-2.0` / `BSD-3-Clause` | `1.88` / `1.85` / `1.64` | Content-addressed blobs, extension pinning, RAM key zeroing, artifact compression |
 | `quinn` | `0.11.12` | `MIT OR Apache-2.0` | `1.85` | QUIC mTLS remote attach (`ikshaka` -> `ikshakad`) |
 | `axum` / `reqwest` | `0.8.9` / `0.13.5` | `MIT` / `MIT OR Apache-2.0` | `1.80` / `1.85.0` | `/v1/system` local control/status API & `/v1/systemone` / RSS HTTP client |
@@ -33,9 +33,9 @@ All versions below were verified directly via `cargo info` and `gh release view`
 
 | Crate | Verified Pin | License | MSRV | Required Features / Notes |
 |---|---|---|---|---|
-| `opentelemetry` / `-otlp` / `-proto` | `0.33.1` | `Apache-2.0` | `1.75.0` | Embedded OTLP gRPC (`:4317`) & HTTP (`:4318`) collector |
-| `tonic` / `tonic-build` / `prost` | `0.14.9` / `0.14.9` / `0.14.6` | `MIT` / `Apache-2.0` | `1.88` / `1.85` | Velociraptor `api.proto` mTLS client & OTLP gRPC lockstep |
-| `tokio-tungstenite` / `notify` | `0.30.0` / `9.0.0` | `MIT` / `CC0-1.0` | `1.85` / `1.91` | Zeek 9.0 `Cluster::listen_websocket()` & JSON/TOML log tailing |
+| `opentelemetry` / `-otlp` / `-proto` | `0.33.1` | `Apache-2.0` | `1.75.0` | Embedded OTLP gRPC (`:4317`) & HTTP (`:4318`) collector (`gen-tonic`, `trace`, `logs`, `metrics`, `with-serde`) |
+| `tonic` / `tonic-prost` / `tonic-prost-build` / `prost` / `prost-types` | `0.14.9` / `0.14.9` / `0.14.9` / `0.14.6` / `0.14.6` | `MIT` / `Apache-2.0` | `1.88` / `1.85` | Velociraptor clean-room `velociraptor_api.proto` mTLS client & OTLP gRPC lockstep (`tls-ring`, `gzip`, `zstd`) |
+| `tokio-tungstenite` / `notify` / `zeromq` / `hmac` | `0.30.0` / `9.0.0` / `0.7.0` / `0.13.0` | `MIT` / `CC0-1.0` / `MIT` / `MIT OR Apache-2.0` | `1.85` / `1.91` / `1.89` / `1.85` | Zeek 9.0 `Cluster::listen_websocket()` (`rustls-tls-webpki-roots`), ZeroMQ (`tcp`/`ipc`), JSON/TOML tailing, HMAC webhook verification |
 | `redis` | **`1.8.3`** | `BSD-3-Clause` | `1.88` | Explicit stable pin for Suricata EVE Redis Streams (avoid `2.0.0-rc.5`) |
 | `rusqlite` / `redb` | `0.43.0` / `5.0.1` | `MIT` / `MIT OR Apache-2.0` | `1.89.0` / `1.90` | Lean default core: operational WAL + FTS5 ledger (`rusqlite`), durable outbox (`redb`) |
 | `duckdb` / `arrow` / `lancedb` | `1.20001.0` / `60.2.0` / `0.42.1` | `MIT` / `Apache-2.0` | `1.88` / `1.95.0` | **Strictly optional off-by-default Cargo features** (`analytics-duckdb`, `vector-lancedb`); default builds stream to BYO external sinks |
@@ -69,7 +69,7 @@ All versions below were verified directly via `cargo info` and `gh release view`
 
 ## 2. Phased Implementation Roadmap (Phase 0 – Phase 7)
 
-> **Current Status:** Planning milestones (`M1–M7`) are complete (`main @ a46121c`). **Phase 0 implementation is active** on `feat/phase-0-foundation` (`/swarm` executes all implementation, testing, git/CI, and journal work; `/teamwork` strictly checks and audits `/swarm`'s completed phase output before phase sign-off); Phases 1–7 remain queued.
+> **Current Status:** Planning milestones (`M1–M7`) are complete (`main @ a46121c`), and **Phase 0 is `DONE @ 95e20c9`** (`CI 47873466843`, `/teamwork` audit `PASS`). **Phase 1 implementation (`ikshaka-ingest`) is active** on `feat/phase-1-ingest` (`/swarm` executes all implementation, testing, git/CI, and journal work; `/teamwork` strictly checks and audits `/swarm`'s completed phase output before phase sign-off); Phases 2–7 remain queued.
 
 | Phase | Target Crates / Deliverables | Key Engineering Activities | Real-World Exit Gate |
 |---|---|---|---|
