@@ -117,6 +117,21 @@ fn sign_hmac_header(secret: &[u8], body: &[u8]) -> String {
     format!("sha256={hex}")
 }
 
+async fn wait_for_condition<T>(
+    timeout: Duration,
+    mut sample: impl FnMut() -> T,
+    ready: impl Fn(&T) -> bool,
+) -> T {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let val = sample();
+        if ready(&val) || tokio::time::Instant::now() >= deadline {
+            return val;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
 async fn poll_until_count(
     source: &dyn TelemetrySource,
     expected: usize,
@@ -522,17 +537,25 @@ async fn declarative_toml_replay_scrubbing_cursor_resume_and_vault_readback() {
     assert_eq!(rate_limiter.total_shed(), 1);
     rl_src.stop().await;
 
-    // Confirm bus received events including TelemetryShed
+    // Confirm bus received events including TelemetryShed without timing out on Windows redb fsyncs
+    bus.close();
     let mut saw_shed = false;
-    while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(100), bus.recv())
-        .await
-        .unwrap_or(Ok(None))
-    {
-        if matches!(msg.payload, BusPayload::TelemetryShed { .. }) {
-            saw_shed = true;
+    let mut drained = 0usize;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(msg) = bus.recv().await.expect("bus recv") {
+            drained += 1;
+            if matches!(msg.payload, BusPayload::TelemetryShed { .. }) {
+                saw_shed = true;
+            }
         }
-    }
-    assert!(saw_shed, "expected TelemetryShed bus signal");
+    })
+    .await
+    .expect("drain PriorityEventBus within 15s");
+    assert!(
+        saw_shed,
+        "expected TelemetryShed bus signal (drained={drained}, bus_shed={})",
+        bus.telemetry_shed_count()
+    );
 }
 
 #[tokio::test]
@@ -766,10 +789,12 @@ async fn tls_syslog_receiver_mtls_rfc5424_rfc3164_and_untrusted_rejection() {
     let _ = tls.shutdown().await;
     drop(tls);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline && receiver.stats().rejected_oversized == 0 {
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    wait_for_condition(
+        Duration::from_secs(5),
+        || receiver.stats(),
+        |s| s.rejected_oversized >= 1,
+    )
+    .await;
 
     // 3. Untrusted client cert fails mTLS handshake
     let bad_cfg = build_mtls_client_config(
@@ -785,11 +810,12 @@ async fn tls_syslog_receiver_mtls_rfc5424_rfc3164_and_untrusted_rejection() {
         let res = bad_tls.read(&mut buf).await;
         assert!(matches!(res, Err(_) | Ok(0)));
     }
-    let tls_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < tls_deadline && receiver.stats().rejected_tls == 0 {
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    let stats = receiver.stats();
+    let stats = wait_for_condition(
+        Duration::from_secs(5),
+        || receiver.stats(),
+        |s| s.rejected_tls >= 1 && s.rejected_oversized >= 1,
+    )
+    .await;
     assert!(
         stats.rejected_tls >= 1,
         "untrusted cert must be counted: {stats:?}"
@@ -994,9 +1020,20 @@ async fn webhook_ocsf_receiver_mtls_axum_hmac_ocsf_ecs_and_rejections() {
     let rogue_res =
         send_mtls_https_post(addr, &pki, true, "/v1/ingest", Some(&ocsf_sig), &ocsf_bytes).await;
     assert!(rogue_res.is_err(), "untrusted mTLS client must be rejected");
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(receiver.stats().rejected_auth >= 2);
-    assert!(receiver.stats().rejected_tls >= 1);
+    let stats = wait_for_condition(
+        Duration::from_secs(5),
+        || receiver.stats(),
+        |s| s.rejected_auth >= 2 && s.rejected_tls >= 1,
+    )
+    .await;
+    assert!(
+        stats.rejected_auth >= 2,
+        "expected >=2 auth rejections: {stats:?}"
+    );
+    assert!(
+        stats.rejected_tls >= 1,
+        "expected >=1 tls rejections: {stats:?}"
+    );
 
     receiver.stop().await;
 }
@@ -1115,15 +1152,16 @@ async fn uds_collector_receiver_mode_0600_and_peer_cred_uid_enforcement() {
         }
         Err(_) => None,
     };
-    let deny_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deny_deadline && denied_receiver.stats().rejected_uid == 0 {
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    let denied_stats = wait_for_condition(
+        Duration::from_secs(5),
+        || denied_receiver.stats(),
+        |s| s.rejected_uid >= 1,
+    )
+    .await;
     drop(denied_stream);
     assert!(
-        denied_receiver.stats().rejected_uid >= 1,
-        "disallowed peer_cred UID must be rejected, stats={:?}",
-        denied_receiver.stats()
+        denied_stats.rejected_uid >= 1,
+        "disallowed peer_cred UID must be rejected, stats={denied_stats:?}",
     );
     assert!(
         denied_receiver
@@ -1335,10 +1373,20 @@ async fn mtls_tcp_byo_receiver_cross_platform_ingestion_and_rogue_cert_rejection
         let res = bad_tls.read(&mut buf).await;
         assert!(matches!(res, Err(_) | Ok(0)));
     }
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let stats = receiver.stats();
-    assert!(stats.rejected_tls >= 1);
-    assert!(stats.rejected_oversized >= 1);
+    let stats = wait_for_condition(
+        Duration::from_secs(5),
+        || receiver.stats(),
+        |s| s.rejected_tls >= 1 && s.rejected_oversized >= 1,
+    )
+    .await;
+    assert!(
+        stats.rejected_tls >= 1,
+        "expected >=1 tls rejections: {stats:?}"
+    );
+    assert!(
+        stats.rejected_oversized >= 1,
+        "expected >=1 oversized rejections: {stats:?}"
+    );
 
     receiver.stop().await;
 }
