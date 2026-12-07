@@ -9,10 +9,12 @@ use std::time::Duration;
 
 use chrono::{TimeDelta, TimeZone, Utc};
 use ikshaka_core::{
-    ActuatorKind, ApprovalRequest, ApprovalScope, ArtifactVault, BlastRadiusTier,
-    ContainmentActuator, ContainmentIntent, ContainmentOutcome, CoreError, EntityKind, KillSwitch,
-    KillTriggerSource, QualityFlag, RedactionState, SecurityProfile, Severity, SourceKind,
-    TelemetrySource,
+    ActuatorKind, ArtifactVault, ContainmentActuator, ContainmentIntent, ContainmentOutcome,
+    CoreError, EntityKind, QualityFlag, RedactionState, Severity, SourceKind, TelemetrySource,
+};
+#[cfg(unix)]
+use ikshaka_core::{
+    ApprovalRequest, ApprovalScope, BlastRadiusTier, KillSwitch, KillTriggerSource, SecurityProfile,
 };
 use ikshaka_ingest::IngestError;
 use ikshaka_ingest::pcap_util::{read_pcap_file, verify_packet_checksums};
@@ -20,6 +22,7 @@ use ikshaka_ingest::suricata::{
     SuricataConfig, SuricataSocketContainmentActuator, SuricataSource, SuricataTransport,
     ingest_eve_line, parse_eve_line,
 };
+#[cfg(unix)]
 use ikshaka_policy::{
     AtomicKillSwitch, ContainmentCoordinator, PolicyApprovalGate, ProtectedAssets,
 };
@@ -47,6 +50,35 @@ impl TempDirGuard {
 }
 
 impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(unix)]
+struct ShortSocketDirGuard {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl ShortSocketDirGuard {
+    fn new(prefix: &str) -> Self {
+        static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let pid = std::process::id();
+        let seq = NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = PathBuf::from(format!("/tmp/{prefix}-{pid}-{seq}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create short socket dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShortSocketDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
@@ -469,7 +501,12 @@ async fn unix_stream_socket_ingests_newline_and_framed_eve_json() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDirGuard::new("ikshaka-suricata-uds");
-    let sock_path = dir.path().join("eve.sock");
+    let sock_dir = ShortSocketDirGuard::new("iks");
+    let sock_path = sock_dir.path().join("e.sock");
+    assert!(
+        sock_path.as_os_str().len() < 100,
+        "UDS socket path must stay under macOS SUN_LEN (104 bytes)"
+    );
     let vault = Arc::new(
         FsArtifactVault::open(VaultConfig::new(dir.path().join("vault"), 1024 * 1024))
             .expect("open vault"),
@@ -579,8 +616,12 @@ async fn unix_stream_and_actuator_return_explicit_unsupported_error_on_non_unix(
 #[cfg(unix)]
 #[tokio::test]
 async fn suricata_socket_containment_actuator_enforces_policy_and_executes_commands() {
-    let dir = TempDirGuard::new("ikshaka-suricata-cmd");
-    let sock_path = dir.path().join("suricata-command.sock");
+    let sock_dir = ShortSocketDirGuard::new("iks");
+    let sock_path = sock_dir.path().join("c.sock");
+    assert!(
+        sock_path.as_os_str().len() < 100,
+        "UDS socket path must stay under macOS SUN_LEN (104 bytes)"
+    );
     let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind suricatasc listener");
 
     let recorded_cmds: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
