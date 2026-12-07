@@ -21,11 +21,11 @@
 
 ## Implementation Phases (Phase 0 – Phase 7)
 
-> **Note:** Phase 0 implementation (`feat/phase-0-foundation`) remediated all 14 `/teamwork` audit findings (`#1–#14`) and passed local verification (`cargo fmt`, `clippy -D warnings` across default/tier/optional features, `36/36` default + `37/37` `tier-privileged` + `36/36` `tier-live-byo` + `8/8` `vector-lancedb` + `8/8` `analytics-duckdb` tests, `cargo deny check` + `--all-features`), queued for remote GitHub Actions CI verification and `@verifier` + `/teamwork` sign-off. Phases 1–7 remain `DEFERRED / NOT STARTED`.
+> **Note:** Phase 0 implementation (`feat/phase-0-foundation`) remediated all 14 `/teamwork` audit findings (`#1–#14`), passed local verification (`cargo fmt`, `clippy -D warnings` across default/tier/optional features, `36/36` default + `37/37` `tier-privileged` + `36/36` `tier-live-byo` + `8/8` `vector-lancedb` + `8/8` `analytics-duckdb` tests, `cargo deny check` + `--all-features`), and passed remote GitHub Actions CI run `47847338435` (`573dd41`, `completed/success` across all 15 executed jobs including `Tier 1` on Linux/macOS/Windows, `Tier 2 Privileged Linux Integration`, `Rust fmt, clippy & zero-mock audit`, `Cargo Deny`, YAML/docs/OBS lint, and `Mandatory CI Gate`, with `0` `Tier 2` `rust-cache` annotations), ready for `@verifier` and `/teamwork` audit sign-off. Phases 1–7 remain `DEFERRED / NOT STARTED`.
 
 | Phase | Target Scope | Status |
 |---|---|---|
-| **Phase 0** | Workspace Skeleton (`Cargo.toml`, `deny.toml`), `ikshaka-core` (15 ports), `ikshaka-bus`, `ikshaka-storage` (lean core + BYO sinks + optional features), `ikshaka-policy` (`Strict`/`Balanced`/`Flexible`, `KillSwitch`, R3 scrubber) | `LOCAL VERIFIED — CI RUN PENDING (feat/phase-0-foundation)` |
+| **Phase 0** | Workspace Skeleton (`Cargo.toml`, `deny.toml`), `ikshaka-core` (15 ports), `ikshaka-bus`, `ikshaka-storage` (lean core + BYO sinks + optional features), `ikshaka-policy` (`Strict`/`Balanced`/`Flexible`, `KillSwitch`, R3 scrubber) | `CI GREEN (47847338435 @ 573dd41) — FINAL AUDIT PENDING (feat/phase-0-foundation)` |
 | **Phase 1** | `ikshaka-ingest` (Velociraptor, Suricata, Zeek, OTLP + declarative TOML JSONL/Syslog/Webhook/OCSF-ECS & `0600` UDS) | `DEFERRED / NOT STARTED` |
 | **Phase 2** | Stage 1 (`ikshaka-graph` + `ikshaka-triage` pure-Rust BYO `POST /v1/systemone` System-1 client) | `DEFERRED / NOT STARTED` |
 | **Phase 3** | Stage 2 (`ikshaka-sandbox`, `ikshaka-extensions` quarantine→pin→rollback, `ikshaka-investigate` 3-transport BYO Hermes + `ikshaka-mcp`, `ikshaka-chatboard` RSS) | `DEFERRED / NOT STARTED` |
