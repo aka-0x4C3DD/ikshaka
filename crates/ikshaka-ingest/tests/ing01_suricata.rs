@@ -14,8 +14,8 @@ use ikshaka_core::{
 };
 #[cfg(unix)]
 use ikshaka_core::{
-    ApprovalRequest, ApprovalScope, BlastRadiusTier, ContainmentOutcome, KillSwitch,
-    KillTriggerSource, SecurityProfile,
+    ApprovalGate, ApprovalRequest, ApprovalScope, ApprovalTicket, BlastRadiusTier,
+    ContainmentOutcome, KillSwitch, KillTriggerSource, SecurityProfile,
 };
 use ikshaka_ingest::IngestError;
 use ikshaka_ingest::pcap_util::{read_pcap_file, verify_packet_checksums};
@@ -674,7 +674,8 @@ async fn suricata_socket_containment_actuator_enforces_policy_and_executes_comma
     let coord = ContainmentCoordinator::new(gate.clone(), kill.clone());
     let actuator = SuricataSocketContainmentActuator::new(&sock_path)
         .with_kill_switch(kill.clone())
-        .with_approval_gate(gate.clone());
+        .with_approval_gate(gate.clone())
+        .with_session_id("sess-sur-1");
 
     let now = Utc::now();
     let intent = ContainmentIntent {
@@ -788,6 +789,149 @@ async fn suricata_socket_containment_actuator_enforces_policy_and_executes_comma
         Err(CoreError::PolicyViolation { .. })
     ));
 
+    // 6. Canonical arguments digest binding (unconsumed ticket): mutated ttl_secs and mutated parameters["hostbit"]
+    let drift_ticket = gate
+        .issue_human_ticket(
+            &req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .unwrap();
+    let mut bad_ttl_intent = intent.clone();
+    bad_ttl_intent.ttl_secs = Some(9_999_999);
+    assert!(matches!(
+        actuator.apply(&bad_ttl_intent, Some(&drift_ticket)).await,
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    let mut bad_param_intent = intent.clone();
+    bad_param_intent
+        .parameters
+        .insert("hostbit".to_owned(), "evil_hostbit".to_owned());
+    assert!(matches!(
+        actuator.apply(&bad_param_intent, Some(&drift_ticket)).await,
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    // 7. Attached PolicyApprovalGate checks: gate.revoke_ticket (on cloned ticket), forged autonomous,
+    //    AllowScopedSession under Strict, empty session_id, and session_id mismatch
+    let revokable_ticket = gate
+        .issue_human_ticket(
+            &req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .unwrap();
+    assert!(!revokable_ticket.revoked);
+    gate.revoke_ticket(revokable_ticket.ticket_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        actuator.apply(&intent, Some(&revokable_ticket)).await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+
+    let after_reset = Utc::now();
+    let forged_autonomous = ApprovalTicket::issue(
+        &req,
+        ApprovalScope::AllowOnce,
+        after_reset + TimeDelta::minutes(5),
+        "policy:autonomous",
+        after_reset,
+    )
+    .unwrap();
+    assert!(matches!(
+        actuator.apply(&intent, Some(&forged_autonomous)).await,
+        Err(CoreError::ApprovalDenied { ref reason }) if reason.contains("forged")
+    ));
+
+    let scoped_under_strict = ApprovalTicket::issue(
+        &req,
+        ApprovalScope::AllowScopedSession { ttl_secs: 60 },
+        after_reset + TimeDelta::minutes(5),
+        "operator-alice",
+        after_reset,
+    )
+    .unwrap();
+    assert!(matches!(
+        actuator.apply(&intent, Some(&scoped_under_strict)).await,
+        Err(CoreError::PolicyViolation { ref rule, .. }) if rule == "approval.scoped_session_disallowed"
+    ));
+
+    let mut empty_sess_req = req.clone();
+    empty_sess_req.session_id = "   ".to_owned();
+    let empty_sess_ticket = ApprovalTicket::issue(
+        &empty_sess_req,
+        ApprovalScope::AllowOnce,
+        after_reset + TimeDelta::minutes(5),
+        "operator-alice",
+        after_reset,
+    )
+    .unwrap();
+    assert!(matches!(
+        actuator.apply(&intent, Some(&empty_sess_ticket)).await,
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    let other_sess_req = ApprovalRequest::new(
+        "suricata.add_hostbit",
+        serde_json::json!({
+            "ip": "203.0.113.77",
+            "ttl_secs": 300,
+            "parameters": {"hostbit": "ikshaka_c2_block"}
+        }),
+        "203.0.113.77",
+        "sess-sur-other",
+        BlastRadiusTier::LowReversible,
+        "remove-hostbit 203.0.113.77",
+        SecurityProfile::Strict,
+        now,
+        now + TimeDelta::minutes(10),
+    )
+    .unwrap();
+    let other_sess_ticket = gate
+        .issue_human_ticket(
+            &other_sess_req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .unwrap();
+    assert!(matches!(
+        actuator.apply(&intent, Some(&other_sess_ticket)).await,
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    // 8. Compensating undo/rollback still executes when KillSwitch is tripped (while dry_run blocks)
+    let ticket_undo = gate
+        .issue_human_ticket(
+            &req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .unwrap();
+    let applied_for_ks = coord
+        .execute_containment(&actuator, &intent, &req, Some(&ticket_undo))
+        .await
+        .expect("second apply succeeds");
+    kill.trigger(
+        KillTriggerSource::HotkeyF12,
+        Some("operator-alice".to_owned()),
+        "halt after apply".to_owned(),
+    );
+    assert!(matches!(
+        actuator.dry_run_healthcheck(&intent).await,
+        Err(CoreError::KillSwitchActive)
+    ));
+    let undone_during_ks = coord
+        .undo(&actuator, &applied_for_ks)
+        .await
+        .expect("undo/rollback must succeed even when KillSwitch is active");
+    assert_eq!(undone_during_ks.outcome, ContainmentOutcome::RolledBack);
+
     let cmds = recorded_cmds.lock().await.clone();
     let names: Vec<&str> = cmds
         .iter()
@@ -795,7 +939,15 @@ async fn suricata_socket_containment_actuator_enforces_policy_and_executes_comma
         .collect();
     assert_eq!(
         names,
-        vec!["version", "version", "add-hostbit", "remove-hostbit"]
+        vec![
+            "version",
+            "version",
+            "add-hostbit",
+            "remove-hostbit",
+            "version",
+            "add-hostbit",
+            "remove-hostbit",
+        ]
     );
     assert_eq!(cmds[2]["arguments"]["ipaddress"], "203.0.113.77");
     assert_eq!(cmds[2]["arguments"]["hostbit"], "ikshaka_c2_block");

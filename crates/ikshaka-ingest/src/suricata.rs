@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::net::IpAddr;
@@ -9,13 +9,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use ikshaka_core::{
-    ActuatorKind, ApprovalScope, ApprovalTicket, ArtifactVault, BoxFuture, ContainmentActuator,
-    ContainmentIntent, ContainmentOutcome, ContainmentReceipt, CoreError, EntityKind, EntityRef,
-    EventEnvelope, KillSwitch, NetworkTuple, RedactionState, Severity, SourceKind, TelemetrySource,
+    ActuatorKind, ApprovalTicket, ArtifactVault, BoxFuture, ContainmentActuator, ContainmentIntent,
+    ContainmentOutcome, ContainmentReceipt, CoreError, EntityKind, EntityRef, EventEnvelope,
+    NetworkTuple, RedactionState, Severity, SourceKind, TelemetrySource,
 };
-use ikshaka_policy::{
-    AtomicKillSwitch, PolicyApprovalGate, ProtectedAssets, validate_human_operator_id,
-};
+use ikshaka_policy::{AtomicKillSwitch, PolicyApprovalGate, ProtectedAssets};
 use ikshaka_storage::CursorDedupStore;
 use notify::{Event as NotifyEvent, RecursiveMode, Watcher};
 use serde_json::{Map, Value};
@@ -23,6 +21,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::actuator_guard::ActuatorPolicyGuards;
 use crate::error::IngestError;
 use crate::normalize::{
     EntityExtractionInput, NormalizationInput, normalize_event, parse_severity,
@@ -36,7 +35,6 @@ const EVE_READ_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_ACTUATOR_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_HOSTBIT_NAME: &str = "ikshaka_block";
 const DEFAULT_HOSTBIT_EXPIRE_SECS: u64 = 900;
-const AUTONOMOUS_POLICY_OPERATOR_ID: &str = "policy:autonomous";
 
 /// Transport mode for external Suricata EVE JSON ingestion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1665,13 +1663,10 @@ pub type SuricataSocketActuator = SuricataSocketContainmentActuator;
 /// Policy-gated `ContainmentActuator` wrapping Suricata's `suricatasc` Unix command socket.
 pub struct SuricataSocketContainmentActuator {
     socket_path: PathBuf,
-    kill_switch: Option<Arc<AtomicKillSwitch>>,
-    approval_gate: Option<Arc<PolicyApprovalGate>>,
-    protected_assets: Option<ProtectedAssets>,
     command_timeout: Duration,
     suricata_handshake: bool,
     active_hostbits: Mutex<HashMap<(Uuid, String), String>>,
-    consumed_once_tickets: Mutex<HashSet<Uuid>>,
+    guards: ActuatorPolicyGuards,
 }
 
 impl SuricataSocketContainmentActuator {
@@ -1679,31 +1674,34 @@ impl SuricataSocketContainmentActuator {
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
-            kill_switch: None,
-            approval_gate: None,
-            protected_assets: None,
             command_timeout: DEFAULT_ACTUATOR_TIMEOUT,
             suricata_handshake: false,
             active_hostbits: Mutex::new(HashMap::new()),
-            consumed_once_tickets: Mutex::new(HashSet::new()),
+            guards: ActuatorPolicyGuards::default(),
         }
     }
 
     /// Attaches an `AtomicKillSwitch` checked prior to containment execution.
     pub fn with_kill_switch(mut self, kill_switch: Arc<AtomicKillSwitch>) -> Self {
-        self.kill_switch = Some(kill_switch);
+        self.guards.kill_switch = Some(kill_switch);
         self
     }
 
-    /// Attaches a `PolicyApprovalGate` to synchronize kill-switch invalidations.
+    /// Attaches a `PolicyApprovalGate` to synchronize kill-switch invalidations and ticket checks.
     pub fn with_approval_gate(mut self, gate: Arc<PolicyApprovalGate>) -> Self {
-        self.approval_gate = Some(gate);
+        self.guards.approval_gate = Some(gate);
         self
     }
 
     /// Attaches a `ProtectedAssets` registry blocking containment on high-value assets.
     pub fn with_protected_assets(mut self, protected: ProtectedAssets) -> Self {
-        self.protected_assets = Some(protected);
+        self.guards.protected_assets = Some(protected);
+        self
+    }
+
+    /// Binds this actuator instance to an expected `session_id`.
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.guards.expected_session_id = Some(session_id.into());
         self
     }
 
@@ -1722,104 +1720,6 @@ impl SuricataSocketContainmentActuator {
     /// Returns the configured command socket path.
     pub fn socket_path(&self) -> &PathBuf {
         &self.socket_path
-    }
-
-    fn check_kill_switch(&self) -> Result<(), CoreError> {
-        if let Some(ks) = &self.kill_switch
-            && ks.is_tripped()
-        {
-            return Err(CoreError::KillSwitchActive);
-        }
-        if let Some(gate) = &self.approval_gate {
-            gate.sync_kill_switch()?;
-        }
-        Ok(())
-    }
-
-    async fn verify_apply_policy(
-        &self,
-        intent: &ContainmentIntent,
-        ticket: Option<&ApprovalTicket>,
-    ) -> Result<(), CoreError> {
-        self.check_kill_switch()?;
-
-        if intent.target.trim().is_empty() {
-            return Err(CoreError::Validation {
-                field: "target".to_owned(),
-                reason: "containment target must not be empty".to_owned(),
-            });
-        }
-        if intent.rollback_token.trim().is_empty() {
-            return Err(CoreError::Validation {
-                field: "rollback_token".to_owned(),
-                reason: "rollback_token is mandatory before containment execution".to_owned(),
-            });
-        }
-        if let Some(protected) = &self.protected_assets
-            && protected.is_protected(&intent.target)
-        {
-            return Err(CoreError::PolicyViolation {
-                rule: "protected_assets".to_owned(),
-                reason: format!("target `{}` is protected from containment", intent.target),
-            });
-        }
-
-        let Some(ticket) = ticket else {
-            return Err(CoreError::ApprovalDenied {
-                reason: "suricatasc containment requires an ApprovalTicket".to_owned(),
-            });
-        };
-        if ticket.revoked {
-            return Err(CoreError::ApprovalDenied {
-                reason: "approval ticket has been revoked".to_owned(),
-            });
-        }
-        if Utc::now() > ticket.expiry_utc {
-            return Err(CoreError::ApprovalExpired);
-        }
-        ticket.verify_integrity()?;
-
-        if ticket.operator_id != AUTONOMOUS_POLICY_OPERATOR_ID {
-            validate_human_operator_id(&ticket.operator_id)?;
-        }
-        if let Some(ks) = &self.kill_switch
-            && let Some(sig) = ks.last_signal()
-            && ticket.issued_at <= sig.triggered_at
-        {
-            return Err(CoreError::ApprovalDenied {
-                reason: "approval ticket invalidated by KillSwitch".to_owned(),
-            });
-        }
-
-        if ticket.operation_kind != intent.operation_kind {
-            return Err(CoreError::TicketMismatch {
-                reason: "operation_kind mismatch".to_owned(),
-            });
-        }
-        if ticket.target != intent.target {
-            return Err(CoreError::TicketMismatch {
-                reason: "target mismatch".to_owned(),
-            });
-        }
-        if let Some(tid) = intent.ticket_id
-            && tid != ticket.ticket_id
-        {
-            return Err(CoreError::TicketMismatch {
-                reason: "intent.ticket_id mismatch".to_owned(),
-            });
-        }
-        if matches!(ticket.scope, ApprovalScope::AllowOnce)
-            && self
-                .consumed_once_tickets
-                .lock()
-                .await
-                .contains(&ticket.ticket_id)
-        {
-            return Err(CoreError::ApprovalDenied {
-                reason: "AllowOnce approval ticket has already been applied".to_owned(),
-            });
-        }
-        Ok(())
     }
 
     async fn send_socket_command(&self, payload: &Value) -> Result<Value, CoreError> {
@@ -1928,13 +1828,7 @@ impl ContainmentActuator for SuricataSocketContainmentActuator {
         intent: &'a ContainmentIntent,
     ) -> BoxFuture<'a, Result<ContainmentReceipt, CoreError>> {
         Box::pin(async move {
-            self.check_kill_switch()?;
-            if intent.target.trim().is_empty() {
-                return Err(CoreError::Validation {
-                    field: "target".to_owned(),
-                    reason: "containment target must not be empty".to_owned(),
-                });
-            }
+            self.guards.check_pre_action(&intent.target)?;
             let cmd = serde_json::json!({ "command": "version" });
             let resp = self.send_socket_command(&cmd).await?;
             let outcome = if is_suricatasc_ok(&resp) {
@@ -1960,10 +1854,14 @@ impl ContainmentActuator for SuricataSocketContainmentActuator {
         ticket: Option<&'a ApprovalTicket>,
     ) -> BoxFuture<'a, Result<ContainmentReceipt, CoreError>> {
         Box::pin(async move {
-            self.verify_apply_policy(intent, ticket).await?;
-            let ticket_to_consume = ticket
-                .filter(|t| matches!(t.scope, ApprovalScope::AllowOnce))
-                .map(|t| t.ticket_id);
+            let _validated_ticket = self
+                .guards
+                .validate_apply(
+                    intent,
+                    ticket,
+                    "suricatasc containment requires an ApprovalTicket",
+                )
+                .await?;
 
             let ip: IpAddr = intent
                 .target
@@ -2007,9 +1905,6 @@ impl ContainmentActuator for SuricataSocketContainmentActuator {
                 });
             }
 
-            if let Some(tid) = ticket_to_consume {
-                self.consumed_once_tickets.lock().await.insert(tid);
-            }
             self.active_hostbits
                 .lock()
                 .await
