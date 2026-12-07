@@ -2024,3 +2024,146 @@ fn tier2_privileged_export_enforces_nofollow_and_mode_0600_even_under_elevated_u
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn coordinated_dispatch_lease_single_claim_and_early_abort_prevent_allow_once_replay() {
+    let kill = Arc::new(AtomicKillSwitch::new());
+    let gate = Arc::new(PolicyApprovalGate::new(
+        SecurityProfile::Balanced,
+        ProtectedAssets::default(),
+        kill.clone(),
+    ));
+    let coord = ContainmentCoordinator::new(gate.clone(), kill.clone());
+    let now = Utc::now();
+
+    let mk_req = |sess: &str| {
+        ApprovalRequest::new(
+            "containment.block_ip",
+            serde_json::json!({"ip": "203.0.113.120", "ttl_secs": 120, "action": "drop"}),
+            "203.0.113.120",
+            sess,
+            BlastRadiusTier::HighImpact,
+            "remove rule",
+            SecurityProfile::Balanced,
+            now,
+            now + TimeDelta::minutes(5),
+        )
+        .unwrap()
+    };
+
+    // 1. Single-claim lease behavior: begin_coordinated_dispatch allows exactly ONE claim.
+    let req1 = mk_req("sess-lease-1");
+    let t1 = gate
+        .issue_human_ticket(
+            &req1,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .unwrap();
+    {
+        let lease = gate
+            .begin_coordinated_dispatch(&req1, &t1)
+            .expect("lease acquired");
+        assert_eq!(gate.active_coordinated_dispatch_count(), 1);
+        gate.consume_or_claim_actuator_dispatch(&req1, &t1)
+            .expect("first claim succeeds");
+        assert_eq!(gate.active_coordinated_dispatch_count(), 0);
+        assert!(matches!(
+            gate.consume_or_claim_actuator_dispatch(&req1, &t1),
+            Err(CoreError::ApprovalDenied { .. })
+        ));
+        drop(lease);
+    }
+    assert_eq!(gate.active_coordinated_dispatch_count(), 0);
+    assert!(matches!(
+        gate.verify_ticket(&req1, &t1).await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+
+    // 2. Lease cleanup on early abort: dropping lease without claiming leaves active_dispatches == 0
+    //    and consumed_once permanently populated so no later claim succeeds.
+    let req2 = mk_req("sess-lease-abort");
+    let t2 = gate
+        .issue_human_ticket(
+            &req2,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .unwrap();
+    {
+        let _early_abort_lease = gate
+            .begin_coordinated_dispatch(&req2, &t2)
+            .expect("lease acquired before early abort");
+        assert_eq!(gate.active_coordinated_dispatch_count(), 1);
+    }
+    assert_eq!(gate.active_coordinated_dispatch_count(), 0);
+    assert!(matches!(
+        gate.consume_or_claim_actuator_dispatch(&req2, &t2),
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+    assert!(matches!(
+        gate.verify_ticket(&req2, &t2).await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+
+    // 3. Direct consumption via consume_or_claim_actuator_dispatch blocks subsequent claim & consume_ticket.
+    let req3 = mk_req("sess-direct-claim");
+    let t3 = gate
+        .issue_human_ticket(
+            &req3,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .unwrap();
+    gate.consume_or_claim_actuator_dispatch(&req3, &t3)
+        .expect("direct claim succeeds once");
+    assert!(matches!(
+        gate.consume_or_claim_actuator_dispatch(&req3, &t3),
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+    assert!(matches!(
+        gate.consume_ticket(&req3, &t3).await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+
+    // 4. Post-coordinator replay rejection
+    let req4 = mk_req("sess-coord-replay");
+    let t4 = gate
+        .issue_human_ticket(
+            &req4,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .unwrap();
+    let intent4 = ContainmentIntent {
+        intent_id: Uuid::now_v7(),
+        actuator_kind: ActuatorKind::HostFirewall,
+        operation_kind: "containment.block_ip".to_owned(),
+        target: "203.0.113.120".to_owned(),
+        ttl_secs: Some(120),
+        rollback_token: "rb-coord-4".to_owned(),
+        parameters: BTreeMap::from([("action".to_owned(), "drop".to_owned())]),
+        ticket_id: Some(t4.ticket_id),
+    };
+    let rec_act = RecordingFirewallActuator::new(true, 0);
+    let res4 = coord
+        .execute_containment(&rec_act, &intent4, &req4, Some(&t4))
+        .await
+        .expect("first coordinated dispatch succeeds");
+    assert_eq!(res4.outcome, ContainmentOutcome::Applied);
+    assert_eq!(gate.active_coordinated_dispatch_count(), 0);
+    assert!(matches!(
+        gate.consume_or_claim_actuator_dispatch(&req4, &t4),
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+    assert!(matches!(
+        coord
+            .execute_containment(&rec_act, &intent4, &req4, Some(&t4))
+            .await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+}
