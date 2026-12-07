@@ -1,14 +1,16 @@
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use ikshaka_core::{ArtifactId, ArtifactVault, BoxFuture, BusPriority, CoreError};
+use ikshaka_core::{ArtifactId, ArtifactVault, BoxFuture, BusPriority, CoreError, sha256_hex};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::fs_util::{ensure_non_symlink, ensure_private_dir, set_unix_mode, storage_err};
+use crate::fs_util::{
+    ensure_non_symlink, ensure_private_dir, open_private_create_new_file, open_private_rw_file,
+    set_unix_mode, storage_err,
+};
 
 // (priority_code, insertion_seq, compressed_byte_len)
 const BLOBS_TABLE: TableDefinition<&str, (u8, u64, u64)> = TableDefinition::new("vault_blobs");
@@ -75,10 +77,10 @@ impl FsArtifactVault {
         ensure_private_dir(&blobs_dir)?;
 
         let index_path = config.root.join("vault_index.redb");
-        ensure_non_symlink(&index_path)?;
-        let index =
-            Database::create(&index_path).map_err(|e| storage_err("open vault index", e))?;
-        set_unix_mode(&index_path, 0o600)?;
+        let index_file = open_private_rw_file(&index_path)?;
+        let index = Database::builder()
+            .create_with_backend(redb::backends::FileBackend::new(index_file))
+            .map_err(|e| storage_err("open vault index", e))?;
 
         let write_txn = index
             .begin_write()
@@ -186,7 +188,7 @@ impl VaultInner {
             .lock()
             .map_err(|_| CoreError::Internal("vault mutex poisoned".to_owned()))?;
 
-        let digest_hex = sha256_hex_digest(data);
+        let digest_hex = sha256_hex(data);
         let id = ArtifactId::parse(&format!("sha256:{digest_hex}"))?;
         let target_path = self.blob_path_for_hex(&digest_hex);
         ensure_non_symlink(&target_path)?;
@@ -318,11 +320,7 @@ impl VaultInner {
                 let tmp_path = self
                     .blobs_dir
                     .join(format!(".tmp-{digest_hex}-{}", Uuid::now_v7()));
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp_path)
-                    .map_err(|e| storage_err("create temp vault blob", e))?;
+                let mut file = open_private_create_new_file(&tmp_path, 0o400)?;
                 file.write_all(&compressed)
                     .map_err(|e| storage_err("write vault blob", e))?;
                 file.sync_all()
@@ -386,7 +384,7 @@ impl VaultInner {
                 actual: "corrupted-zstd-frame".to_owned(),
             })?;
 
-        let actual_id = format!("sha256:{}", sha256_hex_digest(&plaintext));
+        let actual_id = format!("sha256:{}", sha256_hex(&plaintext));
         if actual_id != id.as_str() {
             return Err(CoreError::IntegrityMismatch {
                 expected: id.as_str().to_owned(),
@@ -453,16 +451,6 @@ where
     } else {
         f()
     }
-}
-
-fn sha256_hex_digest(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 fn priority_to_u8(priority: BusPriority) -> u8 {

@@ -3,9 +3,9 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use ikshaka_core::{
-    ApprovalTicket, ChatboardPost, CoreError, DiagnosticArchiveFormat, EntityKind,
+    ApprovalScope, ApprovalTicket, ChatboardPost, CoreError, DiagnosticArchiveFormat, EntityKind,
     ExtensionManifest, IocWatchlistProposal, PostProvenance, RedactionState, SecurityProfile,
-    Severity, TriageVerdict, WatchlistAction, canonical_json_sha256,
+    Severity, TriageVerdict, WatchlistAction, canonical_json_sha256, validate_human_operator_id,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
@@ -13,10 +13,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::fs_util::{
-    ensure_non_symlink, ensure_private_dir, require_non_blank, set_unix_mode, storage_err,
+    ensure_private_dir, enum_to_str, open_private_rw_file, require_non_blank, set_unix_mode,
+    storage_err,
 };
 
 const GENESIS_PREV_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+pub const DEFAULT_MAX_TIGHTENING_TTL_SECS: u64 = 86_400;
+pub const DEFAULT_MAX_ACTIVE_TIGHTENING: usize = 4_096;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS incidents (
@@ -81,6 +84,12 @@ CREATE TRIGGER IF NOT EXISTS chatboard_posts_ai AFTER INSERT ON chatboard_posts 
     INSERT INTO chatboard_posts_fts(rowid, post_id, provenance, source_label, title, body, iocs_text)
     VALUES (new.seq, new.post_id, new.provenance, new.source_label, new.title, new.body, new.iocs_text);
 END;
+
+CREATE TABLE IF NOT EXISTS consumed_watchlist_tickets (
+    ticket_id TEXT PRIMARY KEY,
+    proposal_id TEXT NOT NULL,
+    consumed_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS audit_ledger (
     seq_id INTEGER PRIMARY KEY,
@@ -190,6 +199,8 @@ pub struct AuditChainStatus {
 pub struct SqliteStore {
     path: PathBuf,
     conn: Mutex<Connection>,
+    max_tightening_ttl_secs: u64,
+    max_active_tightening: usize,
 }
 
 impl SqliteStore {
@@ -199,7 +210,8 @@ impl SqliteStore {
         if let Some(parent) = path.parent() {
             ensure_private_dir(parent)?;
         }
-        ensure_non_symlink(&path)?;
+        // Pre-create/validate non-symlink regular file atomically with O_NOFOLLOW + 0600 mode.
+        drop(open_private_rw_file(&path)?);
 
         let conn = Connection::open(&path).map_err(|e| storage_err("open sqlite", e))?;
         set_unix_mode(&path, 0o600)?;
@@ -217,11 +229,35 @@ impl SqliteStore {
         Ok(Self {
             path,
             conn: Mutex::new(conn),
+            max_tightening_ttl_secs: DEFAULT_MAX_TIGHTENING_TTL_SECS,
+            max_active_tightening: DEFAULT_MAX_ACTIVE_TIGHTENING,
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn with_watchlist_limits(
+        mut self,
+        max_tightening_ttl_secs: u64,
+        max_active_tightening: usize,
+    ) -> Result<Self, CoreError> {
+        if max_tightening_ttl_secs == 0 {
+            return Err(CoreError::Validation {
+                field: "max_tightening_ttl_secs".to_owned(),
+                reason: "must be positive".to_owned(),
+            });
+        }
+        if max_active_tightening == 0 {
+            return Err(CoreError::Validation {
+                field: "max_active_tightening".to_owned(),
+                reason: "must be positive".to_owned(),
+            });
+        }
+        self.max_tightening_ttl_secs = max_tightening_ttl_secs;
+        self.max_active_tightening = max_active_tightening;
+        Ok(self)
     }
 
     pub fn journal_mode(&self) -> Result<String, CoreError> {
@@ -353,16 +389,21 @@ impl SqliteStore {
             });
         }
 
-        let approval_ticket_id = if proposal.requires_human_approval() {
+        if proposal.requires_human_approval() {
             let t = ticket.ok_or_else(|| CoreError::ApprovalDenied {
                 reason: "suppress_or_whitelist requires an approved human ApprovalTicket"
                     .to_owned(),
             })?;
             verify_watchlist_ticket(proposal, t, now)?;
-            Some(t.ticket_id)
-        } else {
-            proposal.approval_ticket_id
-        };
+        } else if proposal.ttl_secs > self.max_tightening_ttl_secs {
+            return Err(CoreError::Validation {
+                field: "ttl_secs".to_owned(),
+                reason: format!(
+                    "tightening ttl_secs {} exceeds cap {}",
+                    proposal.ttl_secs, self.max_tightening_ttl_secs
+                ),
+            });
+        }
 
         let ttl_i64 = i64::try_from(proposal.ttl_secs).map_err(|_| CoreError::Validation {
             field: "ttl_secs".to_owned(),
@@ -374,6 +415,12 @@ impl SqliteStore {
                 field: "ttl_secs".to_owned(),
                 reason: "ttl_secs overflows timestamp".to_owned(),
             })?;
+
+        let approval_ticket_id = if proposal.requires_human_approval() {
+            ticket.map(|t| t.ticket_id)
+        } else {
+            proposal.approval_ticket_id
+        };
 
         let entry = WatchlistEntry {
             proposal_id: proposal.proposal_id,
@@ -388,8 +435,53 @@ impl SqliteStore {
             approval_ticket_id,
         };
 
-        let conn = self.lock_conn()?;
-        conn.execute(
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| storage_err("begin watchlist tx", e))?;
+
+        if proposal.requires_human_approval() {
+            let tid = approval_ticket_id.ok_or_else(|| CoreError::ApprovalDenied {
+                reason: "missing ticket_id".to_owned(),
+            })?;
+            let already_consumed: Option<String> = tx
+                .query_row(
+                    "SELECT ticket_id FROM consumed_watchlist_tickets WHERE ticket_id = ?1",
+                    params![tid.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| storage_err("check consumed watchlist ticket", e))?;
+            if already_consumed.is_some() {
+                return Err(CoreError::ApprovalDenied {
+                    reason: format!("AllowOnce ticket `{tid}` has already been consumed"),
+                });
+            }
+            tx.execute(
+                "INSERT INTO consumed_watchlist_tickets (ticket_id, proposal_id, consumed_at)
+                 VALUES (?1, ?2, ?3)",
+                params![tid.to_string(), entry.proposal_id.to_string(), fmt_ts(now)],
+            )
+            .map_err(|e| storage_err("insert consumed watchlist ticket", e))?;
+        } else {
+            let active_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM ioc_watchlist
+                     WHERE action = 'add_tightening' AND expires_at > ?1",
+                    params![fmt_ts(now)],
+                    |row| row.get(0),
+                )
+                .map_err(|e| storage_err("count active tightening entries", e))?;
+            let active_usize = usize::try_from(active_count).unwrap_or(usize::MAX);
+            if active_usize >= self.max_active_tightening {
+                return Err(CoreError::CapacityExceeded {
+                    resource: "ioc_watchlist_tightening".to_owned(),
+                    limit: self.max_active_tightening,
+                });
+            }
+        }
+
+        tx.execute(
             "INSERT INTO ioc_watchlist (
                 proposal_id, proposed_by, action, indicator_kind, indicator_value,
                 ttl_secs, created_at, expires_at, reason, approval_ticket_id
@@ -408,6 +500,9 @@ impl SqliteStore {
             ],
         )
         .map_err(|e| storage_err("insert watchlist entry", e))?;
+
+        tx.commit()
+            .map_err(|e| storage_err("commit watchlist tx", e))?;
 
         Ok(entry)
     }
@@ -731,6 +826,12 @@ fn verify_watchlist_ticket(
     if now > ticket.expiry_utc {
         return Err(CoreError::ApprovalExpired);
     }
+    if !matches!(ticket.scope, ApprovalScope::AllowOnce) {
+        return Err(CoreError::ApprovalDenied {
+            reason: "watchlist suppression requires ApprovalScope::AllowOnce".to_owned(),
+        });
+    }
+    validate_human_operator_id(&ticket.operator_id)?;
     if let Some(id) = proposal.approval_ticket_id
         && id != ticket.ticket_id
     {
@@ -754,21 +855,13 @@ fn verify_watchlist_ticket(
             reason: "ticket target does not match watchlist indicator".to_owned(),
         });
     }
-    let expected = canonical_json_sha256(&(
-        ticket.operation_kind.as_str(),
-        ticket.canonical_arguments_digest.as_str(),
-        ticket.target.as_str(),
-        ticket.session_id.as_str(),
-        fmt_ts(ticket.expiry_utc),
-        ticket.operator_id.as_str(),
-    ))?;
-    if ticket.binding_sha256 != expected {
-        return Err(CoreError::IntegrityMismatch {
-            expected,
-            actual: ticket.binding_sha256.clone(),
+    let expected_args_digest = canonical_json_sha256(&proposal.canonical_approval_arguments())?;
+    if ticket.canonical_arguments_digest != expected_args_digest {
+        return Err(CoreError::TicketMismatch {
+            reason: "ticket canonical_arguments_digest mismatch for watchlist proposal".to_owned(),
         });
     }
-    Ok(())
+    ticket.verify_integrity()
 }
 
 fn compute_audit_hash(
@@ -808,15 +901,6 @@ fn parse_ts(raw: &str) -> Result<DateTime<Utc>, CoreError> {
 
 fn parse_uuid(raw: &str) -> Result<Uuid, CoreError> {
     Uuid::parse_str(raw).map_err(|e| storage_err("parse uuid", e))
-}
-
-fn enum_to_str<T: Serialize>(value: &T) -> Result<String, CoreError> {
-    match serde_json::to_value(value)? {
-        serde_json::Value::String(s) => Ok(s),
-        other => Err(CoreError::Serialization(format!(
-            "expected enum string, got {other}"
-        ))),
-    }
 }
 
 fn str_to_enum<T: DeserializeOwned>(raw: String) -> Result<T, CoreError> {

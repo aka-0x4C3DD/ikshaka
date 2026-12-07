@@ -3,9 +3,7 @@ use std::path::Path;
 use ikshaka_core::CoreError;
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 
-use crate::fs_util::{
-    ensure_non_symlink, ensure_private_dir, require_non_blank, set_unix_mode, storage_err,
-};
+use crate::fs_util::{ensure_private_dir, open_private_rw_file, require_non_blank, storage_err};
 
 const CURSORS_TABLE: TableDefinition<&str, u64> = TableDefinition::new("sensor_cursors");
 const DEDUP_KEYS_TABLE: TableDefinition<&str, u64> = TableDefinition::new("dedup_keys");
@@ -31,10 +29,11 @@ impl CursorDedupStore {
         if let Some(parent) = path.parent() {
             ensure_private_dir(parent)?;
         }
-        ensure_non_symlink(path)?;
+        let file = open_private_rw_file(path)?;
 
-        let db = Database::create(path).map_err(|e| storage_err("open redb cursor store", e))?;
-        set_unix_mode(path, 0o600)?;
+        let db = Database::builder()
+            .create_with_backend(redb::backends::FileBackend::new(file))
+            .map_err(|e| storage_err("open redb cursor store", e))?;
 
         let write_txn = db
             .begin_write()
