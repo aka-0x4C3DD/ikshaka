@@ -21,12 +21,12 @@
 
 ## Implementation Phases (Phase 0 – Phase 7)
 
-> **Note:** Phase 0 implementation (`feat/phase-0-foundation` @ `95e20c9`) passed local verification, remote GitHub Actions CI run `47873466843` (`completed/success` across all 15 executed jobs), and final `/teamwork` audit sign-off (`PASS`). Phase 1 (`ikshaka-ingest`) is now `IN_PROGRESS` on `feat/phase-1-ingest`. Phases 2–7 remain `DEFERRED / NOT STARTED`.
+> **Note:** Phase 0 implementation (`feat/phase-0-foundation` @ `95e20c9`) passed local verification, remote GitHub Actions CI run `47873466843` (`completed/success` across all 15 executed jobs), and final `/teamwork` audit sign-off (`PASS`). Phase 1 (`ikshaka-ingest`, Wave 1 + Wave 2 merged on `feat/phase-1-ingest`) passed full local verification (`cargo fmt`, `clippy -D warnings` across default/`tier-privileged`/`tier-live-byo`, `tier-privileged --no-run`, isolated keyring `70/70` workspace / `34/34` `ikshaka-ingest` tests, `cargo deny --all-features check`, zero-mock/ignore greps), queued for remote GitHub Actions CI verification and `@verifier` + `/teamwork` audit sign-off. Phases 2–7 remain `DEFERRED / NOT STARTED`.
 
 | Phase | Target Scope | Status |
 |---|---|---|
 | **Phase 0** | Workspace Skeleton (`Cargo.toml`, `deny.toml`), `ikshaka-core` (15 ports), `ikshaka-bus`, `ikshaka-storage` (lean core + BYO sinks + optional features), `ikshaka-policy` (`Strict`/`Balanced`/`Flexible`, `KillSwitch`, R3 scrubber) | `DONE (95e20c9 / CI 47873466843 / Teamwork PASS)` |
-| **Phase 1** | `ikshaka-ingest` (Velociraptor, Suricata, Zeek, OTLP + declarative TOML JSONL/Syslog/Webhook/OCSF-ECS & `0600` UDS) | `IN_PROGRESS (feat/phase-1-ingest)` |
+| **Phase 1** | `ikshaka-ingest` (Velociraptor, Suricata, Zeek, OTLP + declarative TOML JSONL/Syslog/Webhook/OCSF-ECS & `0600` UDS) | `LOCAL VERIFIED — CI RUN PENDING (feat/phase-1-ingest)` |
 | **Phase 2** | Stage 1 (`ikshaka-graph` + `ikshaka-triage` pure-Rust BYO `POST /v1/systemone` System-1 client) | `DEFERRED / NOT STARTED` |
 | **Phase 3** | Stage 2 (`ikshaka-sandbox`, `ikshaka-extensions` quarantine→pin→rollback, `ikshaka-investigate` 3-transport BYO Hermes + `ikshaka-mcp`, `ikshaka-chatboard` RSS) | `DEFERRED / NOT STARTED` |
 | **Phase 4** | `ikshaka-openui` (modular `OpenUI -> Parser -> IR -> Component Registry` + `Effect` policy filter + pure-Rust `MediaAnalyzer` & `DiagnosticPreview`) | `DEFERRED / NOT STARTED` |
