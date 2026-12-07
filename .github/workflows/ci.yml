@@ -401,11 +401,23 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2.9.3
 
+      - name: Provision native build dependencies for optional storage features
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential protobuf-compiler libssl-dev pkg-config cmake
+
       - name: Formatting check
         run: cargo fmt --all -- --check
 
       - name: Clippy check
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --features ikshaka-bus/tier-privileged,ikshaka-storage/tier-privileged,ikshaka-policy/tier-privileged -- -D warnings
+          cargo clippy --workspace --all-targets --features ikshaka-bus/tier-live-byo,ikshaka-storage/tier-live-byo,ikshaka-policy/tier-live-byo -- -D warnings
+          cargo clippy -p ikshaka-storage --all-targets --features vector-lancedb -- -D warnings
+          cargo clippy -p ikshaka-storage --all-targets --features analytics-duckdb -- -D warnings
 
       - name: Zero-mock and zero-#[ignore] audit
         shell: bash
@@ -448,7 +460,7 @@ jobs:
         with:
           toolchain: '1.100.1'
       - uses: Swatinem/rust-cache@v2.9.3
-      - uses: taiki-e/install-action@v2.90.15
+      - uses: taiki-e/install-action@v2.90.16
         with:
           tool: cargo-nextest
 
@@ -523,7 +535,7 @@ jobs:
         with:
           toolchain: '1.100.1'
       - uses: Swatinem/rust-cache@v2.9.3
-      - uses: taiki-e/install-action@v2.90.15
+      - uses: taiki-e/install-action@v2.90.16
         with:
           tool: cargo-nextest
 
@@ -544,6 +556,9 @@ jobs:
             libssl-dev protobuf-compiler cmake
           echo "/opt/zeek/bin" >> "$GITHUB_PATH"
 
+      - name: Build Tier 2 privileged test binaries (unprivileged)
+        run: cargo nextest run --no-run --workspace --features ikshaka-bus/tier-privileged,ikshaka-storage/tier-privileged,ikshaka-policy/tier-privileged
+
       - name: Run Tier 2 privileged tests
         run: |
           sudo env \
@@ -560,6 +575,10 @@ jobs:
           cargo nextest run --workspace --features ikshaka-bus/tier-privileged,ikshaka-storage/tier-privileged,ikshaka-policy/tier-privileged --retries 0
           DBUS_EOF
           TIER2_EOF
+
+      - name: Restore runner ownership for rust-cache save
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" target "${CARGO_HOME:-$HOME/.cargo}" || true
 
   tier-3-live-byo-gate:
     name: Tier 3 Live BYO Lab Readiness & Qualification Gate
@@ -623,7 +642,7 @@ jobs:
         with:
           toolchain: '1.100.1'
       - uses: Swatinem/rust-cache@v2.9.3
-      - uses: taiki-e/install-action@v2.90.15
+      - uses: taiki-e/install-action@v2.90.16
         with:
           tool: cargo-nextest
 

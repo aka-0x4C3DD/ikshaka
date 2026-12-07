@@ -212,6 +212,16 @@ impl IocWatchlistProposal {
     pub fn requires_human_approval(&self) -> bool {
         matches!(self.action, WatchlistAction::SuppressOrWhitelist)
     }
+
+    /// Canonical JSON payload hashed into an `ApprovalRequest`/`ApprovalTicket` for watchlist suppression.
+    pub fn canonical_approval_arguments(&self) -> serde_json::Value {
+        serde_json::json!({
+            "action": self.action,
+            "indicator_kind": self.indicator_kind,
+            "indicator_value": self.indicator_value,
+            "ttl_secs": self.ttl_secs,
+        })
+    }
 }
 
 /// Supported native terminal OpenUI SOC components (`design/README.md` §6).
