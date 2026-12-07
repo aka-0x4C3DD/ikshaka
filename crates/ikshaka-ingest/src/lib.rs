@@ -5,6 +5,7 @@
 //! declarative `connectors/*.toml` streams) into sealed canonical `EventEnvelope` v1
 //! messages with per-source rate limiting, mTLS helpers, and classic PCAP tooling.
 
+pub(crate) mod actuator_guard;
 pub mod declarative;
 pub mod error;
 pub mod normalize;

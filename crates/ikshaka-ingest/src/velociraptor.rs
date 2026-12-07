@@ -8,11 +8,10 @@ use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use ikshaka_bus::PriorityEventBus;
 use ikshaka_core::{
-    ActuatorKind, ApprovalGate, ApprovalRequest, ApprovalScope, ApprovalTicket, ArtifactVault,
-    BlastRadiusTier, BoxFuture, BusMessage, BusPayload, ContainmentActuator, ContainmentIntent,
-    ContainmentOutcome, ContainmentReceipt, CoreError, EntityKind, EntityRef, EventBus,
-    EventEnvelope, KillSwitch, NetworkTuple, ProcessContext, RedactionState, Severity, SourceKind,
-    TelemetrySource, canonical_json_sha256, sha256_hex,
+    ActuatorKind, ApprovalTicket, ArtifactVault, BoxFuture, BusMessage, BusPayload,
+    ContainmentActuator, ContainmentIntent, ContainmentOutcome, ContainmentReceipt, CoreError,
+    EntityKind, EntityRef, EventBus, EventEnvelope, NetworkTuple, ProcessContext, RedactionState,
+    Severity, SourceKind, TelemetrySource, sha256_hex,
 };
 use ikshaka_policy::{AtomicKillSwitch, PolicyApprovalGate, ProtectedAssets};
 use ikshaka_storage::CursorDedupStore;
@@ -29,6 +28,7 @@ use tonic::{Code, Request, Status};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::actuator_guard::ActuatorPolicyGuards;
 use crate::error::IngestError;
 use crate::normalize::{
     EntityExtractionInput, IngestDispatcher, NormalizationInput, normalize_event, parse_severity,
@@ -735,147 +735,6 @@ impl TelemetrySource for VelociraptorSource {
 
 /// Alias kept for Wave 1 API compatibility with [`VelociraptorContainmentActuator`].
 pub type VelociraptorActuator = VelociraptorContainmentActuator;
-
-#[derive(Default)]
-struct ActuatorPolicyGuards {
-    kill_switch: Option<Arc<AtomicKillSwitch>>,
-    approval_gate: Option<Arc<PolicyApprovalGate>>,
-    protected_assets: Option<ProtectedAssets>,
-    expected_session_id: Option<String>,
-    applied_once_tickets: Mutex<HashSet<Uuid>>,
-}
-
-impl ActuatorPolicyGuards {
-    fn check_pre_action(&self, target: &str) -> Result<(), CoreError> {
-        if let Some(ks) = &self.kill_switch
-            && ks.is_tripped()
-        {
-            return Err(CoreError::KillSwitchActive);
-        }
-        if target.trim().is_empty() {
-            return Err(CoreError::Validation {
-                field: "target".to_owned(),
-                reason: "containment target must not be empty".to_owned(),
-            });
-        }
-        if let Some(protected) = &self.protected_assets
-            && protected.is_protected(target)
-        {
-            return Err(CoreError::PolicyViolation {
-                rule: "protected_assets.deny".to_owned(),
-                reason: format!("target `{target}` belongs to ProtectedAssets"),
-            });
-        }
-        Ok(())
-    }
-
-    async fn validate_apply(
-        &self,
-        intent: &ContainmentIntent,
-        ticket: Option<&ApprovalTicket>,
-        missing_ticket_reason: &str,
-    ) -> Result<ApprovalTicket, CoreError> {
-        self.check_pre_action(&intent.target)?;
-        let Some(ticket) = ticket else {
-            return Err(CoreError::ApprovalDenied {
-                reason: missing_ticket_reason.to_owned(),
-            });
-        };
-        if intent.rollback_token.trim().is_empty() {
-            return Err(CoreError::Validation {
-                field: "rollback_token".to_owned(),
-                reason: "rollback_token is mandatory before applying containment".to_owned(),
-            });
-        }
-        if let Some(expected_id) = intent.ticket_id
-            && expected_id != ticket.ticket_id
-        {
-            return Err(CoreError::TicketMismatch {
-                reason: "ContainmentIntent ticket_id does not match ApprovalTicket".to_owned(),
-            });
-        }
-        if ticket.revoked {
-            return Err(CoreError::ApprovalDenied {
-                reason: "approval ticket has been revoked".to_owned(),
-            });
-        }
-        let now = Utc::now();
-        if now > ticket.expiry_utc {
-            return Err(CoreError::ApprovalExpired);
-        }
-        ticket.verify_integrity()?;
-
-        if ticket.operation_kind != intent.operation_kind {
-            return Err(CoreError::TicketMismatch {
-                reason: "operation_kind mismatch".to_owned(),
-            });
-        }
-        if ticket.target != intent.target {
-            return Err(CoreError::TicketMismatch {
-                reason: "target mismatch".to_owned(),
-            });
-        }
-        if ticket.session_id.trim().is_empty() {
-            return Err(CoreError::TicketMismatch {
-                reason: "ApprovalTicket session_id must not be empty".to_owned(),
-            });
-        }
-        if let Some(expected_sess) = &self.expected_session_id
-            && ticket.session_id != *expected_sess
-        {
-            return Err(CoreError::TicketMismatch {
-                reason: "session_id mismatch".to_owned(),
-            });
-        }
-
-        let matched_args = match_canonical_arguments(intent, &ticket.canonical_arguments_digest)?;
-
-        if matches!(ticket.scope, ApprovalScope::AllowOnce) {
-            let applied = self.applied_once_tickets.lock().await;
-            if applied.contains(&ticket.ticket_id) {
-                return Err(CoreError::ApprovalDenied {
-                    reason: "AllowOnce approval ticket has already been consumed".to_owned(),
-                });
-            }
-        }
-
-        if let Some(gate) = &self.approval_gate {
-            gate.sync_kill_switch()?;
-            let active_profile = gate.active_profile();
-            let mut synthetic_req = ApprovalRequest::new(
-                &intent.operation_kind,
-                matched_args,
-                &intent.target,
-                &ticket.session_id,
-                BlastRadiusTier::LowReversible,
-                &intent.rollback_token,
-                active_profile,
-                ticket.issued_at,
-                ticket.expiry_utc,
-            )?;
-            synthetic_req.request_id = ticket.request_id;
-            match gate.verify_ticket(&synthetic_req, ticket).await {
-                Ok(()) => {}
-                Err(CoreError::ApprovalDenied { reason })
-                    if reason == "AllowOnce approval ticket has already been consumed" =>
-                {
-                    // `ContainmentCoordinator` consumes `AllowOnce` immediately before calling `apply`;
-                    // `applied_once_tickets` still blocks any replay directly on this actuator.
-                }
-                Err(err) => return Err(err),
-            }
-        }
-
-        if matches!(ticket.scope, ApprovalScope::AllowOnce) {
-            self.applied_once_tickets
-                .lock()
-                .await
-                .insert(ticket.ticket_id);
-        }
-
-        Ok(ticket.clone())
-    }
-}
 
 /// Policy-gated `ContainmentActuator` executing `CreateHunt` / `CancelHunt` over RW mTLS `:8001`
 /// and `dry_run_healthcheck` over RO mTLS `:8001`.
@@ -1613,53 +1472,6 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String), CoreError> {
         .ok_or_else(|| CoreError::Transport(format!("invalid HTTP status line: {status_line}")))?;
     let body = String::from_utf8_lossy(&raw[split + 4..]).trim().to_owned();
     Ok((status, body))
-}
-
-fn match_canonical_arguments(
-    intent: &ContainmentIntent,
-    expected_digest: &str,
-) -> Result<Value, CoreError> {
-    let params_obj: Map<String, Value> = intent
-        .parameters
-        .iter()
-        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-        .collect();
-
-    let mut candidates = Vec::new();
-    for include_target in [true, false] {
-        for nested_params in [true, false] {
-            for target_key in ["target", "ip", "host"] {
-                if !include_target && target_key != "target" {
-                    continue;
-                }
-                let mut map = Map::new();
-                if include_target {
-                    map.insert(target_key.to_owned(), Value::String(intent.target.clone()));
-                }
-                if let Some(ttl) = intent.ttl_secs {
-                    map.insert("ttl_secs".to_owned(), Value::from(ttl));
-                }
-                if nested_params {
-                    map.insert("parameters".to_owned(), Value::Object(params_obj.clone()));
-                } else {
-                    for (k, v) in &params_obj {
-                        map.insert(k.clone(), v.clone());
-                    }
-                }
-                candidates.push(Value::Object(map));
-            }
-        }
-    }
-
-    for candidate in candidates {
-        if canonical_json_sha256(&candidate)? == expected_digest {
-            return Ok(candidate);
-        }
-    }
-
-    Err(CoreError::TicketMismatch {
-        reason: "canonical_arguments_digest does not match ContainmentIntent parameters".to_owned(),
-    })
 }
 
 fn status_to_ingest_err(op: &str, status: Status) -> IngestError {
