@@ -53,7 +53,6 @@ opentelemetry-proto = { version = "0.33.1", features = ["gen-tonic", "trace", "l
 axum = "0.8.9"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
-rustls-pemfile = "2.2.0"
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 notify = "9.0.0"

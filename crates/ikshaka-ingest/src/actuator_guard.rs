@@ -121,17 +121,7 @@ impl ActuatorPolicyGuards {
 
         let matched_args = match_canonical_arguments(intent, &ticket.canonical_arguments_digest)?;
 
-        if matches!(ticket.scope, ApprovalScope::AllowOnce) {
-            let applied = self.applied_once_tickets.lock().await;
-            if applied.contains(&ticket.ticket_id) {
-                return Err(CoreError::ApprovalDenied {
-                    reason: "AllowOnce approval ticket has already been consumed".to_owned(),
-                });
-            }
-        }
-
         if let Some(gate) = &self.approval_gate {
-            gate.sync_kill_switch()?;
             let active_profile = gate.active_profile();
             let mut synthetic_req = ApprovalRequest::new(
                 &intent.operation_kind,
@@ -145,16 +135,7 @@ impl ActuatorPolicyGuards {
                 ticket.expiry_utc,
             )?;
             synthetic_req.request_id = ticket.request_id;
-            match gate.verify_ticket(&synthetic_req, ticket).await {
-                Ok(()) => {}
-                Err(CoreError::ApprovalDenied { reason })
-                    if reason == "AllowOnce approval ticket has already been consumed" =>
-                {
-                    // `ContainmentCoordinator` consumes `AllowOnce` immediately before calling `apply`;
-                    // `applied_once_tickets` still blocks any replay directly on this actuator.
-                }
-                Err(err) => return Err(err),
-            }
+            gate.consume_or_claim_actuator_dispatch(&synthetic_req, ticket)?;
         } else {
             if ticket.operator_id != AUTONOMOUS_POLICY_OPERATOR_ID {
                 validate_human_operator_id(&ticket.operator_id)?;
@@ -167,13 +148,15 @@ impl ActuatorPolicyGuards {
                     reason: "approval ticket invalidated by KillSwitch".to_owned(),
                 });
             }
-        }
-
-        if matches!(ticket.scope, ApprovalScope::AllowOnce) {
-            self.applied_once_tickets
-                .lock()
-                .await
-                .insert(ticket.ticket_id);
+            if matches!(ticket.scope, ApprovalScope::AllowOnce) {
+                let mut applied = self.applied_once_tickets.lock().await;
+                if applied.contains(&ticket.ticket_id) {
+                    return Err(CoreError::ApprovalDenied {
+                        reason: "AllowOnce approval ticket has already been consumed".to_owned(),
+                    });
+                }
+                applied.insert(ticket.ticket_id);
+            }
         }
 
         Ok(ticket.clone())
@@ -234,7 +217,11 @@ mod tests {
     use std::collections::BTreeMap;
 
     use chrono::TimeDelta;
-    use ikshaka_core::{ActuatorKind, ApprovalGate, KillTriggerSource, SecurityProfile};
+    use ikshaka_core::{
+        ActuatorKind, ApprovalGate, ArtifactId, ArtifactManifest, KillTriggerSource, MediaKind,
+        SecurityProfile,
+    };
+    use ikshaka_policy::HybridEgressGate;
 
     use super::*;
 
@@ -407,6 +394,117 @@ mod tests {
         ks.reset("operator-alice").unwrap();
         assert!(matches!(
             guards.validate_apply(&intent, Some(&pre_kill), "req").await,
+            Err(CoreError::ApprovalDenied { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn guard_prevents_cross_instance_and_hybrid_egress_allow_once_replay() {
+        let ks = Arc::new(AtomicKillSwitch::new());
+        let gate = Arc::new(PolicyApprovalGate::new(
+            SecurityProfile::Balanced,
+            ProtectedAssets::default(),
+            ks.clone(),
+        ));
+        let guard_a = ActuatorPolicyGuards {
+            kill_switch: Some(ks.clone()),
+            approval_gate: Some(gate.clone()),
+            ..Default::default()
+        };
+        let guard_b = ActuatorPolicyGuards {
+            kill_switch: Some(ks),
+            approval_gate: Some(gate.clone()),
+            ..Default::default()
+        };
+
+        let now = Utc::now();
+        let intent = sample_intent("203.0.113.50", Some(300), "c2_block");
+        let req = ApprovalRequest::new(
+            "suricata.add_hostbit",
+            serde_json::json!({
+                "ip": "203.0.113.50",
+                "ttl_secs": 300,
+                "parameters": {"hostbit": "c2_block"}
+            }),
+            "203.0.113.50",
+            "sess-cross",
+            BlastRadiusTier::HighImpact,
+            "remove hostbit",
+            SecurityProfile::Balanced,
+            now,
+            now + TimeDelta::minutes(5),
+        )
+        .unwrap();
+        let ticket = gate
+            .issue_human_ticket(
+                &req,
+                ApprovalScope::AllowOnce,
+                now + TimeDelta::minutes(5),
+                "operator-alice",
+            )
+            .unwrap();
+
+        guard_a
+            .validate_apply(&intent, Some(&ticket), "req")
+            .await
+            .expect("first direct claim succeeds");
+        assert!(matches!(
+            guard_b.validate_apply(&intent, Some(&ticket), "req").await,
+            Err(CoreError::ApprovalDenied { .. })
+        ));
+
+        // Ticket consumed by HybridEgressGate cannot be replayed into ActuatorPolicyGuards
+        let hybrid = HybridEgressGate::new(gate.clone());
+        let artifact_id = ArtifactId::from_bytes(b"redacted-image-bytes");
+        let manifest = ArtifactManifest {
+            artifact_id: artifact_id.clone(),
+            media_kind: MediaKind::Image,
+            mime_type: "image/png".to_owned(),
+            byte_len: 20,
+            created_at: now,
+            metadata: BTreeMap::new(),
+            keyframe_refs: Vec::new(),
+            bounded_preview: None,
+        };
+        let mut img_req = ApprovalRequest::new(
+            "hybrid.egress_image",
+            serde_json::json!({"target": artifact_id.as_str(), "parameters": {}}),
+            artifact_id.as_str(),
+            "sess-hybrid-img",
+            BlastRadiusTier::HighImpact,
+            "none",
+            SecurityProfile::Balanced,
+            now,
+            now + TimeDelta::minutes(5),
+        )
+        .unwrap();
+        img_req.artifact_sha256 = Some(artifact_id.clone());
+        let img_ticket = gate
+            .issue_human_ticket(
+                &img_req,
+                ApprovalScope::AllowOnce,
+                now + TimeDelta::minutes(5),
+                "operator-alice",
+            )
+            .unwrap();
+        hybrid
+            .validate_hybrid_artifact_egress(&manifest, Some(&img_req), Some(&img_ticket), true)
+            .expect("HybridEgressGate consumes AllowOnce ticket");
+
+        let replay_intent = ContainmentIntent {
+            intent_id: Uuid::now_v7(),
+            actuator_kind: ActuatorKind::ExternalWebhook,
+            operation_kind: "hybrid.egress_image".to_owned(),
+            target: artifact_id.as_str().to_owned(),
+            ttl_secs: None,
+            rollback_token: "rb-img".to_owned(),
+            parameters: BTreeMap::new(),
+            ticket_id: Some(img_ticket.ticket_id),
+        };
+        assert!(matches!(
+            guard_a
+                .validate_apply(&replay_intent, Some(&img_ticket), "req")
+                .await,
             Err(CoreError::ApprovalDenied { .. })
         ));
     }

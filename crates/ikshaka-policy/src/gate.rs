@@ -135,8 +135,29 @@ struct TicketLedger {
     issued: HashMap<Uuid, ApprovalTicket>,
     revoked: HashMap<Uuid, DateTime<Utc>>,
     consumed_once: HashMap<Uuid, DateTime<Utc>>,
+    active_coordinated_dispatches: HashMap<Uuid, String>,
     scoped_sessions: Vec<ApprovalTicket>,
     invalidated_at_or_before: Option<DateTime<Utc>>,
+}
+
+/// RAII lease held by [`ContainmentCoordinator`] across a single `apply()` dispatch.
+///
+/// If dropped without being claimed via [`PolicyApprovalGate::consume_or_claim_actuator_dispatch`],
+/// the un-claimed active dispatch entry is removed while the ticket remains permanently recorded
+/// in `consumed_once` so it cannot be replayed.
+pub struct CoordinatedDispatchLease<'a> {
+    gate: &'a PolicyApprovalGate,
+    ticket_id: Option<Uuid>,
+}
+
+impl Drop for CoordinatedDispatchLease<'_> {
+    fn drop(&mut self) {
+        if let Some(ticket_id) = self.ticket_id
+            && let Ok(mut ledger) = self.gate.ledger.write()
+        {
+            ledger.active_coordinated_dispatches.remove(&ticket_id);
+        }
+    }
 }
 
 impl TicketLedger {
@@ -218,6 +239,14 @@ impl PolicyApprovalGate {
                 )
             })
             .unwrap_or((0, 0, 0, 0))
+    }
+
+    /// Returns the number of unclaimed in-flight coordinated `AllowOnce` dispatch leases.
+    pub fn active_coordinated_dispatch_count(&self) -> usize {
+        self.ledger
+            .read()
+            .map(|l| l.active_coordinated_dispatches.len())
+            .unwrap_or(0)
     }
 
     /// Prunes expired tickets and revocation/consumption tombstones as of `now`.
@@ -406,19 +435,15 @@ impl PolicyApprovalGate {
         request: &ApprovalRequest,
         ticket: &ApprovalTicket,
     ) -> Result<(), CoreError> {
-        self.verify_ticket_sync(request, ticket)?;
+        let active = self.preflight_ticket_check(request, ticket)?;
+        let mut ledger = self
+            .ledger
+            .write()
+            .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
+        let now = Utc::now();
+        ledger.prune_expired(now);
+        self.verify_ticket_with_ledger(&ledger, active, request, ticket, now, true)?;
         if matches!(ticket.scope, ApprovalScope::AllowOnce) {
-            let mut ledger = self
-                .ledger
-                .write()
-                .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
-            let now = Utc::now();
-            ledger.prune_expired(now);
-            if ledger.consumed_once.contains_key(&ticket.ticket_id) {
-                return Err(CoreError::ApprovalDenied {
-                    reason: "AllowOnce approval ticket has already been consumed".to_owned(),
-                });
-            }
             ledger
                 .consumed_once
                 .insert(ticket.ticket_id, ticket.expiry_utc);
@@ -435,11 +460,102 @@ impl PolicyApprovalGate {
         self.consume_ticket_sync(request, ticket)
     }
 
+    /// Atomically verifies and consumes an `AllowOnce` ticket for [`ContainmentCoordinator`],
+    /// returning a [`CoordinatedDispatchLease`] whose single claim may be consumed by the
+    /// downstream actuator via [`Self::consume_or_claim_actuator_dispatch`].
+    pub fn begin_coordinated_dispatch(
+        &self,
+        request: &ApprovalRequest,
+        ticket: &ApprovalTicket,
+    ) -> Result<CoordinatedDispatchLease<'_>, CoreError> {
+        let active = self.preflight_ticket_check(request, ticket)?;
+        let mut ledger = self
+            .ledger
+            .write()
+            .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
+        let now = Utc::now();
+        ledger.prune_expired(now);
+        self.verify_ticket_with_ledger(&ledger, active, request, ticket, now, true)?;
+
+        let lease_ticket_id = if matches!(ticket.scope, ApprovalScope::AllowOnce) {
+            ledger
+                .consumed_once
+                .insert(ticket.ticket_id, ticket.expiry_utc);
+            ledger
+                .active_coordinated_dispatches
+                .insert(ticket.ticket_id, ticket.binding_sha256.clone());
+            Some(ticket.ticket_id)
+        } else {
+            None
+        };
+
+        Ok(CoordinatedDispatchLease {
+            gate: self,
+            ticket_id: lease_ticket_id,
+        })
+    }
+
+    /// Atomically verifies a ticket and either claims the active coordinated `AllowOnce` lease
+    /// (preventing cross-actuator or post-coordinator replay) or consumes a fresh `AllowOnce` ticket.
+    pub fn consume_or_claim_actuator_dispatch(
+        &self,
+        request: &ApprovalRequest,
+        ticket: &ApprovalTicket,
+    ) -> Result<(), CoreError> {
+        let active = self.preflight_ticket_check(request, ticket)?;
+        let mut ledger = self
+            .ledger
+            .write()
+            .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
+        let now = Utc::now();
+        ledger.prune_expired(now);
+        self.verify_ticket_with_ledger(&ledger, active, request, ticket, now, false)?;
+
+        if matches!(ticket.scope, ApprovalScope::AllowOnce) {
+            if ledger
+                .active_coordinated_dispatches
+                .get(&ticket.ticket_id)
+                .is_some_and(|b| b == &ticket.binding_sha256)
+            {
+                ledger
+                    .active_coordinated_dispatches
+                    .remove(&ticket.ticket_id);
+            } else {
+                match ledger.consumed_once.entry(ticket.ticket_id) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(ticket.expiry_utc);
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        return Err(CoreError::ApprovalDenied {
+                            reason: "AllowOnce approval ticket has already been consumed"
+                                .to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn verify_ticket_sync(
         &self,
         request: &ApprovalRequest,
         ticket: &ApprovalTicket,
     ) -> Result<(), CoreError> {
+        let active = self.preflight_ticket_check(request, ticket)?;
+        let now = Utc::now();
+        let ledger = self
+            .ledger
+            .read()
+            .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
+        self.verify_ticket_with_ledger(&ledger, active, request, ticket, now, true)
+    }
+
+    fn preflight_ticket_check(
+        &self,
+        request: &ApprovalRequest,
+        ticket: &ApprovalTicket,
+    ) -> Result<SecurityProfile, CoreError> {
         self.sync_kill_switch()?;
 
         let active = self.active_profile();
@@ -450,46 +566,48 @@ impl PolicyApprovalGate {
             });
         }
 
-        let is_autonomous = ticket.operator_id == AUTONOMOUS_POLICY_OPERATOR_ID;
-        if !is_autonomous {
+        if ticket.operator_id != AUTONOMOUS_POLICY_OPERATOR_ID {
             validate_human_operator_id(&ticket.operator_id)?;
         }
+        Ok(active)
+    }
 
-        let now = Utc::now();
+    fn verify_ticket_with_ledger(
+        &self,
+        ledger: &TicketLedger,
+        active: SecurityProfile,
+        request: &ApprovalRequest,
+        ticket: &ApprovalTicket,
+        now: DateTime<Utc>,
+        check_consumed_once: bool,
+    ) -> Result<(), CoreError> {
+        if ledger.revoked.contains_key(&ticket.ticket_id) {
+            return Err(CoreError::ApprovalDenied {
+                reason: "approval ticket has been revoked".to_owned(),
+            });
+        }
+        if check_consumed_once && ledger.consumed_once.contains_key(&ticket.ticket_id) {
+            return Err(CoreError::ApprovalDenied {
+                reason: "AllowOnce approval ticket has already been consumed".to_owned(),
+            });
+        }
+        if ledger
+            .invalidated_at_or_before
+            .is_some_and(|cutoff| ticket.issued_at <= cutoff)
         {
-            let ledger = self
-                .ledger
-                .read()
-                .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
-            if ledger.revoked.contains_key(&ticket.ticket_id) {
-                return Err(CoreError::ApprovalDenied {
-                    reason: "approval ticket has been revoked".to_owned(),
-                });
-            }
-            if ledger.consumed_once.contains_key(&ticket.ticket_id) {
-                return Err(CoreError::ApprovalDenied {
-                    reason: "AllowOnce approval ticket has already been consumed".to_owned(),
-                });
-            }
-            if ledger
-                .invalidated_at_or_before
-                .is_some_and(|cutoff| ticket.issued_at <= cutoff)
-            {
-                return Err(CoreError::ApprovalDenied {
-                    reason: "approval ticket invalidated by KillSwitch".to_owned(),
-                });
-            }
-            if is_autonomous
-                && !ledger
-                    .issued
-                    .get(&ticket.ticket_id)
-                    .is_some_and(|t| !t.revoked && t.binding_sha256 == ticket.binding_sha256)
-            {
-                return Err(CoreError::ApprovalDenied {
-                    reason: "autonomous policy ticket missing from gate ledger or forged"
-                        .to_owned(),
-                });
-            }
+            return Err(CoreError::ApprovalDenied {
+                reason: "approval ticket invalidated by KillSwitch".to_owned(),
+            });
+        }
+        if ticket.operator_id == AUTONOMOUS_POLICY_OPERATOR_ID
+            && !ledger
+                .issued
+                .get(&ticket.ticket_id)
+                .is_some_and(|t| !t.revoked && t.binding_sha256 == ticket.binding_sha256)
+        {
+            return Err(CoreError::ApprovalDenied {
+                reason: "autonomous policy ticket missing from gate ledger or forged".to_owned(),
+            });
         }
 
         if matches!(ticket.scope, ApprovalScope::AllowScopedSession { .. }) {
@@ -666,8 +784,10 @@ impl ContainmentCoordinator {
             return Ok(aborted_receipt(actuator, intent, "aborted before apply"));
         }
 
-        // Consume single-use ticket right before dispatch.
-        self.gate.consume_ticket(request, &effective_ticket).await?;
+        // Consume single-use ticket and issue an active dispatch lease right before apply().
+        let _dispatch_lease = self
+            .gate
+            .begin_coordinated_dispatch(request, &effective_ticket)?;
 
         let mut halt_rx = self.kill_switch.subscribe();
         if self.kill_switch.is_tripped() {

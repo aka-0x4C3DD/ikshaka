@@ -16,10 +16,10 @@ use chrono::{TimeDelta, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use ikshaka_bus::{BusConfig, PriorityEventBus};
 use ikshaka_core::{
-    ActuatorKind, ApprovalGate, ApprovalRequest, ApprovalScope, ArtifactVault, BlastRadiusTier,
-    BusPriority, ContainmentActuator, ContainmentIntent, ContainmentOutcome, CoreError, EntityKind,
-    EventBus, KillSwitch, KillTriggerSource, QualityFlag, SecurityProfile, Severity, SourceKind,
-    TelemetrySource,
+    ActuatorKind, ApprovalGate, ApprovalRequest, ApprovalScope, ArtifactId, ArtifactManifest,
+    ArtifactVault, BlastRadiusTier, BusPriority, ContainmentActuator, ContainmentIntent,
+    ContainmentOutcome, CoreError, EntityKind, EventBus, KillSwitch, KillTriggerSource, MediaKind,
+    QualityFlag, SecurityProfile, Severity, SourceKind, TelemetrySource,
 };
 use ikshaka_ingest::declarative::verify_hmac_sha256_signature;
 use ikshaka_ingest::normalize::IngestDispatcher;
@@ -35,7 +35,7 @@ use ikshaka_ingest::velociraptor::{
     extract_mtls_client_identities, proto,
 };
 use ikshaka_policy::{
-    AtomicKillSwitch, ContainmentCoordinator, PolicyApprovalGate, ProtectedAssets,
+    AtomicKillSwitch, ContainmentCoordinator, HybridEgressGate, PolicyApprovalGate, ProtectedAssets,
 };
 use ikshaka_storage::{CursorDedupStore, FsArtifactVault, VaultConfig};
 use serde_json::Value;
@@ -1289,4 +1289,511 @@ async fn signed_webhook_actuator_enforces_mtls_hmac_policy_and_rollback() {
 
     let _ = shutdown_tx.send(());
     srv.await.expect("webhook srv stopped");
+}
+
+#[cfg(unix)]
+struct ShortUdsDirGuard {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl ShortUdsDirGuard {
+    fn new() -> Self {
+        let short = format!("ikv-{}", &Uuid::now_v7().simple().to_string()[..8]);
+        let candidate = PathBuf::from("/tmp").join(&short);
+        let path = if std::fs::create_dir_all(&candidate).is_ok() {
+            candidate
+        } else {
+            let fb = std::env::temp_dir().join(&short);
+            std::fs::create_dir_all(&fb).expect("create fallback UDS temp dir");
+            fb
+        };
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShortUdsDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(unix)]
+async fn spawn_loopback_suricata_sc(
+    sock_path: PathBuf,
+) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let listener = UnixListener::bind(&sock_path).expect("bind suricatasc socket");
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    tokio::spawn(async move {
+                        let (rd, mut wr) = stream.into_split();
+                        let mut reader = BufReader::new(rd);
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            let resp = serde_json::json!({"return": "OK", "message": "ok"});
+                            let mut out = serde_json::to_vec(&resp).unwrap();
+                            out.push(b'\n');
+                            let _ = wr.write_all(&out).await;
+                            let _ = wr.flush().await;
+                            line.clear();
+                        }
+                    });
+                }
+            }
+        }
+    });
+    (stop_tx, handle)
+}
+
+#[tokio::test]
+async fn cross_actuator_hybrid_and_coordinator_allow_once_replay_blocked() {
+    let pki = LoopbackMtlsPki::generate("ikshaka-ing02-replay").expect("pki");
+    let state = Arc::new(Mutex::new(ServerState::default()));
+    let (velo_addr, velo_shutdown, velo_srv) = spawn_velociraptor_server(&pki, state.clone()).await;
+
+    let secret = b"ikshaka-replay-hmac-secret-2026".to_vec();
+    let server_tls = build_mtls_server_config(
+        pki.server_cert_pem.as_bytes(),
+        pki.server_key_pem.as_bytes(),
+        pki.ca_cert_pem.as_bytes(),
+    )
+    .expect("mtls server cfg");
+    let acceptor = build_tls_acceptor(server_tls);
+    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind wh");
+    let wh_addr = tcp.local_addr().expect("wh addr");
+    let wh_state = WebhookServerState {
+        hmac_secret: secret.clone(),
+        healthchecks: Arc::new(AtomicUsize::new(0)),
+        applies: Arc::new(AtomicUsize::new(0)),
+        rollbacks: Arc::new(AtomicUsize::new(0)),
+        active_blocks: Arc::new(Mutex::new(Vec::new())),
+    };
+    let router = Router::new()
+        .route("/v1/containment/healthcheck", post(webhook_handler))
+        .route("/v1/containment/apply", post(webhook_handler))
+        .route("/v1/containment/rollback", post(webhook_handler))
+        .with_state(wh_state.clone());
+    let (wh_shutdown, wh_rx) = oneshot::channel::<()>();
+    let wh_srv = tokio::spawn(async move {
+        axum::serve(MtlsTcpListener { tcp, acceptor }, router)
+            .with_graceful_shutdown(async {
+                let _ = wh_rx.await;
+            })
+            .await
+            .expect("webhook srv");
+    });
+
+    #[cfg(unix)]
+    let uds_guard = ShortUdsDirGuard::new();
+    #[cfg(unix)]
+    let sur_sock = uds_guard.path().join("sc.sock");
+    #[cfg(unix)]
+    let (sur_shutdown, sur_srv) = spawn_loopback_suricata_sc(sur_sock.clone()).await;
+
+    let kill_switch = Arc::new(AtomicKillSwitch::new());
+    let gate = Arc::new(PolicyApprovalGate::new(
+        SecurityProfile::Balanced,
+        ProtectedAssets::default(),
+        kill_switch.clone(),
+    ));
+    let coord = ContainmentCoordinator::new(gate.clone(), kill_switch.clone());
+
+    let velo_cfg = base_config(&pki, velo_addr);
+    let velo_a = VelociraptorContainmentActuator::new(velo_cfg.clone())
+        .with_kill_switch(kill_switch.clone())
+        .with_approval_gate(gate.clone());
+    let velo_b = VelociraptorContainmentActuator::new(velo_cfg.clone())
+        .with_kill_switch(kill_switch.clone())
+        .with_approval_gate(gate.clone());
+    velo_a.connect().await.expect("connect velo_a");
+    velo_b.connect().await.expect("connect velo_b");
+
+    let wh_cfg = SignedWebhookConfig {
+        endpoint: format!("https://127.0.0.1:{}", wh_addr.port()),
+        domain_name: "localhost".to_owned(),
+        healthcheck_path: "/v1/containment/healthcheck".to_owned(),
+        apply_path: "/v1/containment/apply".to_owned(),
+        rollback_path: "/v1/containment/rollback".to_owned(),
+        ca_pem: pki.ca_cert_pem.as_bytes().to_vec(),
+        client_cert_pem: pki.rw_client_cert_pem.as_bytes().to_vec(),
+        client_key_pem: pki.rw_client_key_pem.as_bytes().to_vec(),
+        hmac_secret: zeroize::Zeroizing::new(secret),
+        timeout: Duration::from_secs(5),
+    };
+    let wh_a = SignedWebhookContainmentActuator::new(wh_cfg.clone())
+        .expect("wh_a")
+        .with_kill_switch(kill_switch.clone())
+        .with_approval_gate(gate.clone());
+    let wh_b = SignedWebhookContainmentActuator::new(wh_cfg.clone())
+        .expect("wh_b")
+        .with_kill_switch(kill_switch.clone())
+        .with_approval_gate(gate.clone());
+
+    let now = Utc::now();
+
+    // 1. Direct apply across Velociraptor actuators + simulated restart fails closed on second use
+    let v_intent = ContainmentIntent {
+        intent_id: Uuid::now_v7(),
+        actuator_kind: ActuatorKind::VelociraptorHunt,
+        operation_kind: "velociraptor.create_hunt".to_owned(),
+        target: "C.cross-velo".to_owned(),
+        ttl_secs: Some(300),
+        rollback_token: "rb-cross-v".to_owned(),
+        parameters: BTreeMap::from([("artifact".to_owned(), "Linux.Sys.Ps".to_owned())]),
+        ticket_id: None,
+    };
+    let v_req = ApprovalRequest::new(
+        "velociraptor.create_hunt",
+        VelociraptorContainmentActuator::canonical_arguments_for_intent(&v_intent),
+        &v_intent.target,
+        "sess-cross-v",
+        BlastRadiusTier::HighImpact,
+        "CancelHunt",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .expect("v_req");
+    let v_ticket = gate
+        .issue_human_ticket(
+            &v_req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .expect("v_ticket");
+    let v_intent = ContainmentIntent {
+        ticket_id: Some(v_ticket.ticket_id),
+        ..v_intent
+    };
+
+    let v_applied = velo_a
+        .apply(&v_intent, Some(&v_ticket))
+        .await
+        .expect("velo_a direct apply succeeds once");
+    assert_eq!(v_applied.outcome, ContainmentOutcome::Applied);
+    assert!(matches!(
+        velo_b.apply(&v_intent, Some(&v_ticket)).await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+    let velo_restarted = VelociraptorContainmentActuator::new(velo_cfg.clone())
+        .with_kill_switch(kill_switch.clone())
+        .with_approval_gate(gate.clone());
+    velo_restarted.connect().await.expect("connect restarted");
+    assert!(matches!(
+        velo_restarted.apply(&v_intent, Some(&v_ticket)).await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+
+    // Direct apply across SignedWebhook actuators fails closed on second use
+    let w_intent = ContainmentIntent {
+        intent_id: Uuid::now_v7(),
+        actuator_kind: ActuatorKind::ExternalWebhook,
+        operation_kind: "webhook.block_ip".to_owned(),
+        target: "203.0.113.201".to_owned(),
+        ttl_secs: Some(300),
+        rollback_token: "rb-cross-w".to_owned(),
+        parameters: BTreeMap::from([("action".to_owned(), "drop".to_owned())]),
+        ticket_id: None,
+    };
+    let w_req = ApprovalRequest::new(
+        "webhook.block_ip",
+        VelociraptorContainmentActuator::canonical_arguments_for_intent(&w_intent),
+        &w_intent.target,
+        "sess-cross-w",
+        BlastRadiusTier::HighImpact,
+        "revert",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .expect("w_req");
+    let w_ticket = gate
+        .issue_human_ticket(
+            &w_req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-bob",
+        )
+        .expect("w_ticket");
+    let w_intent = ContainmentIntent {
+        ticket_id: Some(w_ticket.ticket_id),
+        ..w_intent
+    };
+    wh_a.apply(&w_intent, Some(&w_ticket))
+        .await
+        .expect("wh_a direct apply succeeds once");
+    assert!(matches!(
+        wh_b.apply(&w_intent, Some(&w_ticket)).await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+    let wh_restarted = SignedWebhookContainmentActuator::new(wh_cfg)
+        .expect("wh_restarted")
+        .with_kill_switch(kill_switch.clone())
+        .with_approval_gate(gate.clone());
+    assert!(matches!(
+        wh_restarted.apply(&w_intent, Some(&w_ticket)).await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+
+    // Direct apply across SuricataSocket actuators (Unix) fails closed on second use
+    #[cfg(unix)]
+    {
+        use ikshaka_ingest::suricata::SuricataSocketContainmentActuator;
+
+        let sur_a = SuricataSocketContainmentActuator::new(&sur_sock)
+            .with_kill_switch(kill_switch.clone())
+            .with_approval_gate(gate.clone());
+        let sur_b = SuricataSocketContainmentActuator::new(&sur_sock)
+            .with_kill_switch(kill_switch.clone())
+            .with_approval_gate(gate.clone());
+
+        let s_intent = ContainmentIntent {
+            intent_id: Uuid::now_v7(),
+            actuator_kind: ActuatorKind::SuricataSocket,
+            operation_kind: "suricata.add_hostbit".to_owned(),
+            target: "203.0.113.202".to_owned(),
+            ttl_secs: Some(300),
+            rollback_token: "rb-cross-s".to_owned(),
+            parameters: BTreeMap::from([("hostbit".to_owned(), "ikshaka_cross".to_owned())]),
+            ticket_id: None,
+        };
+        let s_req = ApprovalRequest::new(
+            "suricata.add_hostbit",
+            serde_json::json!({
+                "ip": "203.0.113.202",
+                "ttl_secs": 300,
+                "parameters": {"hostbit": "ikshaka_cross"}
+            }),
+            "203.0.113.202",
+            "sess-cross-s",
+            BlastRadiusTier::LowReversible,
+            "remove-hostbit",
+            SecurityProfile::Balanced,
+            now,
+            now + TimeDelta::minutes(5),
+        )
+        .expect("s_req");
+        let s_ticket = gate
+            .issue_human_ticket(
+                &s_req,
+                ApprovalScope::AllowOnce,
+                now + TimeDelta::minutes(5),
+                "operator-alice",
+            )
+            .expect("s_ticket");
+        let s_intent = ContainmentIntent {
+            ticket_id: Some(s_ticket.ticket_id),
+            ..s_intent
+        };
+
+        sur_a
+            .apply(&s_intent, Some(&s_ticket))
+            .await
+            .expect("sur_a direct apply succeeds once");
+        assert!(matches!(
+            sur_b.apply(&s_intent, Some(&s_ticket)).await,
+            Err(CoreError::ApprovalDenied { .. })
+        ));
+    }
+
+    // 2. HybridEgressGate consuming an AllowOnce ticket blocks replay on actuators
+    let hybrid = HybridEgressGate::new(gate.clone());
+    let art_id = ArtifactId::from_bytes(b"clean-png-payload");
+    let manifest = ArtifactManifest {
+        artifact_id: art_id.clone(),
+        media_kind: MediaKind::Image,
+        mime_type: "image/png".to_owned(),
+        byte_len: 17,
+        created_at: now,
+        metadata: BTreeMap::new(),
+        keyframe_refs: Vec::new(),
+        bounded_preview: None,
+    };
+    let mut h_req = ApprovalRequest::new(
+        "hybrid.egress_image",
+        serde_json::json!({"target": art_id.as_str(), "parameters": {}}),
+        art_id.as_str(),
+        "sess-hybrid-replay",
+        BlastRadiusTier::HighImpact,
+        "none",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .expect("h_req");
+    h_req.artifact_sha256 = Some(art_id.clone());
+    let h_ticket = gate
+        .issue_human_ticket(
+            &h_req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .expect("h_ticket");
+    hybrid
+        .validate_hybrid_artifact_egress(&manifest, Some(&h_req), Some(&h_ticket), true)
+        .expect("HybridEgressGate consumes ticket");
+    let h_intent = ContainmentIntent {
+        intent_id: Uuid::now_v7(),
+        actuator_kind: ActuatorKind::ExternalWebhook,
+        operation_kind: "hybrid.egress_image".to_owned(),
+        target: art_id.as_str().to_owned(),
+        ttl_secs: None,
+        rollback_token: "rb-h".to_owned(),
+        parameters: BTreeMap::new(),
+        ticket_id: Some(h_ticket.ticket_id),
+    };
+    assert!(matches!(
+        wh_a.apply(&h_intent, Some(&h_ticket)).await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+
+    // 3. ContainmentCoordinator::execute_containment succeeds ONCE, then blocks actuator_a/b and coord
+    let c_intent = ContainmentIntent {
+        intent_id: Uuid::now_v7(),
+        actuator_kind: ActuatorKind::VelociraptorHunt,
+        operation_kind: "velociraptor.create_hunt".to_owned(),
+        target: "C.coord-once".to_owned(),
+        ttl_secs: Some(300),
+        rollback_token: "rb-coord-once".to_owned(),
+        parameters: BTreeMap::from([("artifact".to_owned(), "Linux.Sys.Users".to_owned())]),
+        ticket_id: None,
+    };
+    let c_req = ApprovalRequest::new(
+        "velociraptor.create_hunt",
+        VelociraptorContainmentActuator::canonical_arguments_for_intent(&c_intent),
+        &c_intent.target,
+        "sess-coord-once",
+        BlastRadiusTier::HighImpact,
+        "CancelHunt",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .expect("c_req");
+    let c_ticket = gate
+        .issue_human_ticket(
+            &c_req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .expect("c_ticket");
+    let c_intent = ContainmentIntent {
+        ticket_id: Some(c_ticket.ticket_id),
+        ..c_intent
+    };
+
+    let c_applied = coord
+        .execute_containment(&velo_a, &c_intent, &c_req, Some(&c_ticket))
+        .await
+        .expect("coordinator executes once");
+    assert_eq!(c_applied.outcome, ContainmentOutcome::Applied);
+    assert_eq!(gate.active_coordinated_dispatch_count(), 0);
+    assert!(matches!(
+        velo_a.apply(&c_intent, Some(&c_ticket)).await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+    assert!(matches!(
+        velo_b.apply(&c_intent, Some(&c_ticket)).await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+    assert!(matches!(
+        coord
+            .execute_containment(&velo_b, &c_intent, &c_req, Some(&c_ticket))
+            .await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+
+    // 4. Mid-flight KillSwitch abort on ContainmentCoordinator leaves AllowOnce consumed & un-replayable
+    {
+        let mut st = state.lock().await;
+        st.create_delay_ms = 250;
+    }
+    let mid_intent = ContainmentIntent {
+        intent_id: Uuid::now_v7(),
+        actuator_kind: ActuatorKind::VelociraptorHunt,
+        operation_kind: "velociraptor.create_hunt".to_owned(),
+        target: "C.midflight-noreplay".to_owned(),
+        ttl_secs: Some(300),
+        rollback_token: "rb-mid-noreplay".to_owned(),
+        parameters: BTreeMap::from([("artifact".to_owned(), "Linux.Sys.Net".to_owned())]),
+        ticket_id: None,
+    };
+    let mid_req = ApprovalRequest::new(
+        "velociraptor.create_hunt",
+        VelociraptorContainmentActuator::canonical_arguments_for_intent(&mid_intent),
+        &mid_intent.target,
+        "sess-mid-noreplay",
+        BlastRadiusTier::HighImpact,
+        "CancelHunt",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .expect("mid_req");
+    let mid_ticket = gate
+        .issue_human_ticket(
+            &mid_req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .expect("mid_ticket");
+    let mid_intent = ContainmentIntent {
+        ticket_id: Some(mid_ticket.ticket_id),
+        ..mid_intent
+    };
+
+    let ks_clone = kill_switch.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        ks_clone.trigger(
+            KillTriggerSource::HotkeyCtrlShiftK,
+            Some("operator-alice".to_owned()),
+            "midflight abort test".to_owned(),
+        );
+    });
+    let mid_res = coord
+        .execute_containment(&velo_a, &mid_intent, &mid_req, Some(&mid_ticket))
+        .await
+        .expect("midflight abort returns AbortedByKillSwitch");
+    assert_eq!(mid_res.outcome, ContainmentOutcome::AbortedByKillSwitch);
+    assert_eq!(gate.active_coordinated_dispatch_count(), 0);
+
+    kill_switch.reset("operator-alice").expect("reset ks");
+    assert!(matches!(
+        velo_b.apply(&mid_intent, Some(&mid_ticket)).await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+    assert!(matches!(
+        coord
+            .execute_containment(&velo_b, &mid_intent, &mid_req, Some(&mid_ticket))
+            .await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+
+    #[cfg(unix)]
+    {
+        let _ = sur_shutdown.send(());
+        let _ = sur_srv.await;
+    }
+    let _ = wh_shutdown.send(());
+    wh_srv.await.expect("wh srv stopped");
+    let _ = velo_shutdown.send(());
+    velo_srv.await.expect("velo srv stopped");
 }
