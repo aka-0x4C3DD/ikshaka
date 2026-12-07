@@ -1,7 +1,7 @@
 # Ikshaka Project Status Tracker
 
-**Last Updated:** `2026-12-06`
-**Current Scope:** Strictly Planning, Feasibility, Repository Bootstrap, Contributor Docs & CI/CD Scaffolding (Zero Application Code).
+**Last Updated:** `2026-12-07`
+**Current Scope:** Phase 0 Implementation Active (`feat/phase-0-foundation`) — `M1–M7` planning complete (`main @ a46121c`); `/swarm` executes implementation, testing, git/CI, and journal work while `/teamwork` strictly checks and audits completed phase output before phase sign-off.
 
 ---
 
@@ -15,17 +15,17 @@
 | **M4** | Independent Rubric Evaluation, Whole-Project Audit, Remote CI Watch & Merge to `main` | `ci/readme-and-scaffolding` -> `main` | DONE (`main` @ `1496777`) | `--no-ff` merge commit `1496777` of `74714b0` into `main` (topic CI `47623681803`, `main` CI `47623865693`, OBS Packaging Sync `47623977347` all `completed/success`) |
 | **M5** | `SemIf-OpenJev` Stage 1 Planning, Human & Agent Contributor Docs, GitHub Templates, and Offline R3 Diagnostics Pipeline | `docs/semif-contributors-diagnostics` -> `main` | DONE (`main` @ `1874937`) | `--no-ff` merge commit `1874937` of `0fcf9d6` into `main` (topic CI `47632676919`, `main` CI `47632845920`, OBS Packaging Sync `47632938779` all `completed/success`) |
 | **M6** | Pure-Rust 2-Binary Headless + TUI/OpenUI Architecture, 100% BYO Stage 1 (`/v1/systemone`) & 3-Transport Stage 2 Hermes (`Strict`/`Balanced`/`Flexible` + `ikshaka-extensions`), Lean Storage & Pure-Rust Media, Split OBS Packaging (`ikshaka-daemon`, `ikshaka-cli`, `ikshaka`), and 3 SOC-Native Zero-Mock CI Tiers | `docs/m6-byo-headless-architecture` -> `main` | DONE (`main` @ `21e60b9`) | `--no-ff` merge commit `21e60b9` of `c35c7c9` into `main` (`main` CI `47640960376`, `OBS Packaging Sync` `47640967414` both `completed/success`); consolidated 2-binary (`ikshakad` headless + `ikshaka` CLI/`ratatui`+OpenUI) 15-crate architecture, 3 split OBS packages, and 3 SOC-native CI tiers (`Tier 1`, `tier-privileged`, `tier-live-byo`) with zero application runtime code; merged non-`main` branches pruned so only `main` remains |
-| **M7** | Pluggable `ContainmentActuator` Port (`15`th Port) & Asymmetric Stage 1 ↔ Stage 2 Chatboard Feedback Loop | `docs/m7-actuators-and-chatboard-loop` | DONE (`docs/m7-actuators-and-chatboard-loop`) | Added `ContainmentActuator` (`dry_run_healthcheck`, `apply`, `rollback_or_compensate`) for built-in + external firewalls/EDRs/signed webhooks behind `ApprovalGate`/`KillSwitch`, and bidirectional `score_with_stage1` co-scoring + asymmetric TTL IoC watchlist / human-gated suppression across `system-architecture.md`, `threat-model.md`, `real-world-testing-strategy.md`, `IMPLEMENTATION_PLAN.md`, `README.md`, `CONTRIBUTING.md`, and `AGENTS.md` |
+| **M7** | Pluggable `ContainmentActuator` Port (`15`th Port) & Asymmetric Stage 1 ↔ Stage 2 Chatboard Feedback Loop | `docs/m7-actuators-and-chatboard-loop` -> `main` | DONE (`main @ a46121c`) | `--no-ff` merge commit `a46121c` of `a7d8957` into `main`; added `ContainmentActuator` (`dry_run_healthcheck`, `apply`, `rollback_or_compensate`) for built-in + external firewalls/EDRs/signed webhooks behind `ApprovalGate`/`KillSwitch`, and bidirectional `score_with_stage1` co-scoring + asymmetric TTL IoC watchlist / human-gated suppression across `system-architecture.md`, `threat-model.md`, `real-world-testing-strategy.md`, `IMPLEMENTATION_PLAN.md`, `README.md`, `CONTRIBUTING.md`, and `AGENTS.md` |
 
 ---
 
 ## Implementation Phases (Phase 0 – Phase 7)
 
-> **Note:** Implementation phases remain `DEFERRED / NOT STARTED` until the full M1–M7 planning package is reviewed and the user explicitly authorizes Phase 0 coding.
+> **Note:** Phase 0 is authorized and `IN_PROGRESS (feat/phase-0-foundation)` (`/swarm` executes all implementation, testing, git/CI, and journal work; `/teamwork` strictly checks and audits `/swarm`'s completed phase output before phase sign-off). Phases 1–7 remain `DEFERRED / NOT STARTED`.
 
 | Phase | Target Scope | Status |
 |---|---|---|
-| **Phase 0** | Workspace Skeleton (`Cargo.toml`, `deny.toml`), `ikshaka-core` (15 ports), `ikshaka-bus`, `ikshaka-storage` (lean core + BYO sinks + optional features), `ikshaka-policy` (`Strict`/`Balanced`/`Flexible`, `KillSwitch`, R3 scrubber) | `DEFERRED / NOT STARTED` |
+| **Phase 0** | Workspace Skeleton (`Cargo.toml`, `deny.toml`), `ikshaka-core` (15 ports), `ikshaka-bus`, `ikshaka-storage` (lean core + BYO sinks + optional features), `ikshaka-policy` (`Strict`/`Balanced`/`Flexible`, `KillSwitch`, R3 scrubber) | `IN_PROGRESS (feat/phase-0-foundation)` |
 | **Phase 1** | `ikshaka-ingest` (Velociraptor, Suricata, Zeek, OTLP + declarative TOML JSONL/Syslog/Webhook/OCSF-ECS & `0600` UDS) | `DEFERRED / NOT STARTED` |
 | **Phase 2** | Stage 1 (`ikshaka-graph` + `ikshaka-triage` pure-Rust BYO `POST /v1/systemone` System-1 client) | `DEFERRED / NOT STARTED` |
 | **Phase 3** | Stage 2 (`ikshaka-sandbox`, `ikshaka-extensions` quarantine→pin→rollback, `ikshaka-investigate` 3-transport BYO Hermes + `ikshaka-mcp`, `ikshaka-chatboard` RSS) | `DEFERRED / NOT STARTED` |

@@ -1,6 +1,6 @@
 # Ikshaka Implementation Plan & Dependency Matrix
 
-**Status:** Planning-Only Baseline (`M7`, `2026-12-06` — Zero Application Code Written)
+**Status:** Phase 0 Implementation Active (2026-12-07)
 **Toolchain Floor:** `rustc >= 1.100` (verified local `1.100.1`), `rustup` channel `stable`, `cargo-deny 0.22.3` (MSRV `1.95.0`).
 **Architecture:** 2 headless-compatible Rust binaries (`ikshakad` headless daemon with zero GUI/rendering deps + `ikshaka` CLI/Ratatui TUI with modular OpenUI rendering), 100% BYO Stage 1 (`POST /v1/systemone`) and BYO 3-transport Stage 2 Hermes, and 3 SOC-native zero-mock CI tiers (`Tier 1`, `tier-privileged`, `tier-live-byo`).
 
@@ -8,14 +8,14 @@
 
 ## 1. Verified Toolchain, Crate & CI/CD Dependency Matrix
 
-All versions below were verified directly via `cargo info` and `gh release view` on `2026-12-06` (strictly excluding pre-release defaults such as `rustls 0.24.0-dev.3`, `redis 2.0.0-rc.5`, and placeholder `ratatui-canvas 0.0.0`, and excluding all desktop GUI libraries `iced`, `gtk`, `ashpd`, `reis`, plus duplicate/bloat crates `tantivy` and `sqlx`):
+All versions below were verified directly via `cargo info` and `gh release view` on `2026-12-06` (`serde_json 1.0.157` and `toml 1.2.3` refreshed `2026-12-07`; strictly excluding pre-release defaults such as `rustls 0.24.0-dev.3`, `redis 2.0.0-rc.5`, and placeholder `ratatui-canvas 0.0.0`, and excluding all desktop GUI libraries `iced`, `gtk`, `ashpd`, `reis`, plus duplicate/bloat crates `tantivy` and `sqlx`):
 
 ### 1.1 Core, Concurrency, Crypto, Sandbox & Transport Crates
 
 | Crate | Verified Pin | License | MSRV | Required Features / Notes |
 |---|---|---|---|---|
 | `tokio` | `1.54.1` | `MIT` | `1.85` | `full` in daemon/runtime crates; minimal features in library crates |
-| `serde` / `serde_json` / `toml` | `1.0.229` / `1.0.154` / `0.9.8` | `MIT OR Apache-2.0` | `1.56` / `1.71` | Canonical `EventEnvelope`, declarative `connectors/*.toml` & security profiles |
+| `serde` / `serde_json` / `toml` | `1.0.229` / `1.0.157` / `1.2.3` | `MIT OR Apache-2.0` | `1.56` / `1.71` / `1.85` | Canonical `EventEnvelope`, declarative `connectors/*.toml` & security profiles |
 | `thiserror` / `anyhow` | `2.0.21` / `1.0.105` | `MIT OR Apache-2.0` | `1.77` / `1.68` | `thiserror` in library crates; `anyhow` in binaries/tests |
 | `tracing` / `tracing-subscriber` | `0.1.44` / `0.3.23` | `MIT` | `1.65.0` | Structured JSON logging + bounded diagnostic ring buffer (no raw secrets) |
 | `clap` | `4.6.10` | `MIT OR Apache-2.0` | `1.85` | `derive` for `ikshakad` & `ikshaka` independent CLI subcommands |
@@ -69,7 +69,7 @@ All versions below were verified directly via `cargo info` and `gh release view`
 
 ## 2. Phased Implementation Roadmap (Phase 0 – Phase 7)
 
-> **Current Status:** Planning-only milestones (`M1–M7`) are active/complete. **Phase 0–7 implementation has NOT started** and remains gated on user approval after reviewing the M7 planning package.
+> **Current Status:** Planning milestones (`M1–M7`) are complete (`main @ a46121c`). **Phase 0 implementation is active** on `feat/phase-0-foundation` (`/swarm` executes all implementation, testing, git/CI, and journal work; `/teamwork` strictly checks and audits `/swarm`'s completed phase output before phase sign-off); Phases 1–7 remain queued.
 
 | Phase | Target Crates / Deliverables | Key Engineering Activities | Real-World Exit Gate |
 |---|---|---|---|
