@@ -140,7 +140,6 @@ async fn ing_03_stress_10000_info_interleaved_with_50_critical_delivers_and_pers
         let msg = bus_port.recv().await.expect("recv P0").expect("P0 message");
         assert_eq!(msg.priority, BusPriority::P0);
         delivered_p0_ids.push(msg.id);
-        bus.ack_p0(msg.id).await.expect("ack P0 alert");
     }
     assert_eq!(delivered_p0_ids, expected_p0_ids);
 
@@ -177,7 +176,7 @@ async fn ing_03_stress_10000_info_interleaved_with_50_critical_delivers_and_pers
     assert!(saw_shed_warning, "Stage 3 must receive TelemetryShed");
     assert_eq!(stage3_p0_ids.len(), 50);
 
-    // Reopen redb from disk and verify 50/50 P0 alerts are persisted durably.
+    // Reopen redb from disk BEFORE acking: all 50/50 un-acked Delivered P0 alerts recover and replay!
     drop(bus);
     let reopened = PriorityEventBus::open(BusConfig::with_channel_capacity(256), &db_path)
         .expect("reopen redb bus");
@@ -187,7 +186,33 @@ async fn ing_03_stress_10000_info_interleaved_with_50_critical_delivers_and_pers
     assert_eq!(durable.len(), 50);
     let persisted_ids: Vec<Uuid> = durable.iter().map(|r| r.message.id).collect();
     assert_eq!(persisted_ids, expected_p0_ids);
-    assert!(durable.iter().all(|r| r.status == DurableP0Status::Acked));
+    assert!(durable.iter().all(|r| r.status == DurableP0Status::Spilled));
+
+    for expected_id in &expected_p0_ids {
+        let msg = reopened
+            .recv()
+            .await
+            .expect("replay un-acked P0")
+            .expect("P0 message");
+        assert_eq!(msg.id, *expected_id);
+        reopened.ack_p0(msg.id).await.expect("ack P0 alert");
+    }
+    assert!(
+        reopened
+            .durable_p0_records()
+            .expect("compacted P0 records")
+            .is_empty()
+    );
+    assert_eq!(reopened.p0_acked_count().expect("p0 acked count"), 50);
+
+    // Reopen again after ack: compacted acked rows do not replay.
+    drop(reopened);
+    let after_ack = PriorityEventBus::open(BusConfig::with_channel_capacity(256), &db_path)
+        .expect("reopen after ack");
+    assert_eq!(after_ack.p0_acked_count().expect("p0 acked count"), 50);
+    assert!(after_ack.durable_p0_records().expect("empty").is_empty());
+    after_ack.close();
+    assert!(after_ack.recv().await.expect("no replay").is_none());
 }
 
 #[tokio::test]
@@ -445,18 +470,19 @@ fn durable_outbox_crash_recovery_replays_unacked_in_order_and_aborts_pending_on_
     assert_eq!(e1.kind, OutboxKind::Stage2Escalation);
     assert_eq!(e2.kind, OutboxKind::ContainmentCommand);
 
-    // Claim and ack e1 -> completed, must not replay.
+    // Claim and ack e1 -> compacted from active storage, must not replay.
     let claimed_1 = outbox.claim_next().expect("claim_next").expect("e1");
     assert_eq!(claimed_1.id, e1.id);
     assert_eq!(claimed_1.status, OutboxStatus::InFlight);
     let acked_1 = outbox.ack(e1.id).expect("ack e1");
     assert_eq!(acked_1.status, OutboxStatus::Acked);
+    assert_eq!(outbox.acked_count().expect("acked count"), 1);
 
-    // Double-ack and claim-after-ack fail closed.
-    assert!(matches!(outbox.ack(e1.id), Err(CoreError::Conflict { .. })));
+    // Double-ack and claim-after-ack fail closed after compaction.
+    assert!(matches!(outbox.ack(e1.id), Err(CoreError::NotFound { .. })));
     assert!(matches!(
         outbox.claim(e1.id),
-        Err(CoreError::Conflict { .. })
+        Err(CoreError::NotFound { .. })
     ));
 
     // Missing UUID returns NotFound.
@@ -547,13 +573,16 @@ fn durable_outbox_crash_recovery_replays_unacked_in_order_and_aborts_pending_on_
         vec![e2.id]
     );
 
-    // Verify payload deserializes intact for containment intent and all_entries preserves seq order.
+    // Verify payload deserializes intact for containment intent and compacted all_entries excludes acked e1.
     let e2_persisted = after_abort.get(e2.id).expect("get e2").expect("e2 exists");
     assert_eq!(e2_persisted.payload, e2.payload);
-    assert_eq!(after_abort.all_entries().expect("all entries").len(), 4);
+    assert_eq!(after_abort.all_entries().expect("all entries").len(), 3);
+    assert_eq!(after_abort.acked_count().expect("acked count"), 1);
 
-    // Once in-flight e2 is compensated and acked, unacked queue is empty.
+    // Once in-flight e2 is compensated and acked, unacked queue is empty and acked count increments.
     after_abort.ack(e2.id).expect("ack compensated e2");
+    assert_eq!(after_abort.acked_count().expect("acked count"), 2);
+    assert_eq!(after_abort.active_count().expect("active count"), 0);
     assert!(
         after_abort
             .recover_unacked()
@@ -658,4 +687,177 @@ async fn config_validation_directory_open_and_concurrent_consumer_wakeup_work() 
     assert_eq!(got.len(), 2);
     assert!(got.contains(&m1.id));
     assert!(got.contains(&m2.id));
+}
+
+#[tokio::test]
+async fn p1_capacity_exceeded_does_not_broadcast_to_stage3() {
+    let temp = TempDirGuard::new();
+    let config = BusConfig {
+        channel_capacity: 5,
+        p1_spill_threshold_pct: 80,
+        max_p1_spill_entries: 2,
+        control_broadcast_capacity: 16,
+        stage3_broadcast_capacity: 32,
+        shed_notify_interval: 1,
+    };
+    let bus = PriorityEventBus::open(config, temp.path().join("p1-stage3.redb")).expect("open bus");
+
+    // Fill RAM to 80% (4/5) and spill WAL to 2/2.
+    for idx in 0..6 {
+        let msg = BusMessage::new(
+            BusPriority::P1,
+            BusPayload::Event(Box::new(make_event(Severity::Medium, &format!("ok-{idx}")))),
+        );
+        bus.publish(msg).await.expect("within p1 capacity");
+    }
+
+    // Subscribe AFTER filling; next P1 exceeds max_p1_spill_entries and must fail closed
+    // without broadcasting any rejected copy onto Stage 3.
+    let mut stage3_rx = bus.subscribe_stage3();
+    let rejected = BusMessage::new(
+        BusPriority::P1,
+        BusPayload::Event(Box::new(make_event(Severity::Medium, "rejected-p1"))),
+    );
+    let err = bus
+        .publish(rejected)
+        .await
+        .expect_err("must fail with CapacityExceeded");
+    assert!(matches!(err, CoreError::CapacityExceeded { limit: 2, .. }));
+    assert!(matches!(stage3_rx.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[tokio::test]
+async fn recv_is_cancel_safe_across_tokio_select_for_p0_and_spilled_items() {
+    let temp = TempDirGuard::new();
+    let bus = PriorityEventBus::open(
+        BusConfig::with_channel_capacity(2),
+        temp.path().join("cancel.redb"),
+    )
+    .expect("open bus");
+
+    let mut expected_ids = Vec::new();
+    // 4 P0 messages (2 in RAM triggering mark_p0_delivered, 2 spilled triggering pop_next_spilled_p0)
+    for idx in 0..4 {
+        let msg = BusMessage::new(
+            BusPriority::P0,
+            BusPayload::Event(Box::new(make_event(
+                Severity::Critical,
+                &format!("p0-{idx}"),
+            ))),
+        );
+        expected_ids.push(msg.id);
+        bus.publish(msg).await.expect("publish p0");
+    }
+    // 3 P1 messages (1 in RAM, 2 spilled at >=80% of cap 2 triggering pop_p1_spill)
+    for idx in 0..3 {
+        let msg = BusMessage::new(
+            BusPriority::P1,
+            BusPayload::Event(Box::new(make_event(Severity::Medium, &format!("p1-{idx}")))),
+        );
+        expected_ids.push(msg.id);
+        bus.publish(msg).await.expect("publish p1");
+    }
+
+    let mut received_ids = Vec::new();
+    while received_ids.len() < expected_ids.len() {
+        tokio::select! {
+            biased;
+            res = bus.recv() => {
+                if let Some(msg) = res.expect("recv") {
+                    received_ids.push(msg.id);
+                }
+            }
+            _ = std::future::ready(()) => {
+                // Deliberately cancel recv() on Poll::Pending mid-redb future when spawned.
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(received_ids, expected_ids);
+}
+
+#[test]
+fn outbox_and_p0_secondary_indexes_scale_to_2000_acked_entries_without_history_scans() {
+    let temp = TempDirGuard::new();
+    let db_path = temp.path().join("scale-2k.redb");
+    let outbox = DurableOutbox::open(&db_path).expect("open outbox");
+
+    for idx in 0..2_000_u32 {
+        let entry = outbox
+            .enqueue_escalation(make_verdict(
+                &format!("scale-{idx}"),
+                TriageOutcome::EscalateStage2,
+            ))
+            .expect("enqueue scale outbox");
+        let claimed = outbox.claim_next().expect("claim_next").expect("entry");
+        assert_eq!(claimed.id, entry.id);
+        outbox.ack(entry.id).expect("ack scale outbox");
+    }
+
+    assert_eq!(outbox.acked_count().expect("acked count"), 2_000);
+    assert_eq!(outbox.active_count().expect("active count"), 0);
+    assert!(outbox.all_entries().expect("compacted entries").is_empty());
+
+    // Enqueue 1 fresh entry and verify claim_next pops immediately via secondary seq index.
+    let fresh = outbox
+        .enqueue_containment(make_containment("203.0.113.55"))
+        .expect("enqueue fresh");
+    let start = std::time::Instant::now();
+    let claimed_fresh = outbox.claim_next().expect("claim fresh").expect("fresh");
+    assert_eq!(claimed_fresh.id, fresh.id);
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    outbox.ack(fresh.id).expect("ack fresh");
+}
+
+#[tokio::test]
+async fn p0_spilled_scale_2000_acked_compacts_and_replays_cleanly() {
+    let temp = TempDirGuard::new();
+    let db_path = temp.path().join("scale-p0-2k.redb");
+    let bus = PriorityEventBus::open(BusConfig::with_channel_capacity(4), &db_path)
+        .expect("open scale bus");
+
+    // 4 items enter P0 RAM and 2,000 items spill into P0_SPILLED_SEQS.
+    let mut expected_ids = Vec::with_capacity(2_004);
+    for idx in 0..2_004_u32 {
+        let msg = BusMessage::new(
+            BusPriority::P0,
+            BusPayload::Event(Box::new(make_event(
+                Severity::Critical,
+                &format!("p0-s-{idx}"),
+            ))),
+        );
+        expected_ids.push(msg.id);
+        bus.publish(msg).await.expect("publish p0");
+    }
+    assert_eq!(bus.queue_depths().p0_overflow, 2_000);
+
+    for expected_id in &expected_ids {
+        let got = bus.recv().await.expect("recv p0").expect("msg");
+        assert_eq!(got.id, *expected_id);
+        bus.ack_p0(got.id).await.expect("ack p0");
+    }
+
+    assert_eq!(bus.p0_acked_count().expect("p0 acked"), 2_004);
+    assert_eq!(bus.p0_active_count().expect("p0 active"), 0);
+    assert!(bus.durable_p0_records().expect("compacted").is_empty());
+
+    // Push 4 into RAM + 1 spilled, then time the spilled pop to verify zero history scan.
+    for idx in 0..5_u32 {
+        let extra = BusMessage::new(
+            BusPriority::P0,
+            BusPayload::Event(Box::new(make_event(
+                Severity::Critical,
+                &format!("p0-tail-{idx}"),
+            ))),
+        );
+        bus.publish(extra).await.expect("publish tail p0");
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..5 {
+        let got = bus.recv().await.expect("recv tail").expect("tail");
+        bus.ack_p0(got.id).await.expect("ack tail");
+    }
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(bus.p0_acked_count().expect("p0 acked final"), 2_009);
 }

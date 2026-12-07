@@ -8,6 +8,7 @@ use ikshaka_core::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Mutex, Notify, broadcast, mpsc, watch};
+use tokio::task::JoinHandle;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -116,11 +117,24 @@ struct P0QueueItem {
     msg: BusMessage,
 }
 
+/// In-flight blocking `redb` operation preserved inside [`BusReceivers`] for `recv()` cancel safety.
+#[derive(Debug)]
+enum PendingRecvOp {
+    MarkP0Delivered {
+        msg: Option<Box<BusMessage>>,
+        handle: JoinHandle<Result<(), CoreError>>,
+    },
+    PopSpilledP0(JoinHandle<Result<Option<BusMessage>, CoreError>>),
+    PopP1Spill(JoinHandle<Result<Option<BusMessage>, CoreError>>),
+}
+
 #[derive(Debug)]
 struct BusReceivers {
     p0_rx: mpsc::Receiver<P0QueueItem>,
     p1_rx: mpsc::Receiver<BusMessage>,
     p2_rx: mpsc::Receiver<BusMessage>,
+    pending_ready: Option<BusMessage>,
+    pending_op: Option<PendingRecvOp>,
 }
 
 /// Bounded multi-priority internal event bus backed by `tokio` channels and `redb`.
@@ -171,6 +185,8 @@ impl PriorityEventBus {
                 p0_rx,
                 p1_rx,
                 p2_rx,
+                pending_ready: None,
+                pending_op: None,
             }),
             p0_enqueue_gate: Mutex::new(()),
             p1_enqueue_gate: Mutex::new(()),
@@ -224,15 +240,25 @@ impl PriorityEventBus {
         Ok(report)
     }
 
-    /// Marks a persisted `P0` message acknowledged in `redb`.
+    /// Marks a persisted `P0` message acknowledged and compacts it from active `redb` storage.
     pub async fn ack_p0(&self, msg_id: Uuid) -> Result<(), CoreError> {
         let outbox = self.outbox.clone();
         run_blocking(move || outbox.ack_p0(msg_id)).await
     }
 
-    /// Reads all persisted `P0` durability records directly from `redb`.
+    /// Reads all active (un-acked) `P0` durability records directly from `redb`.
     pub fn durable_p0_records(&self) -> Result<Vec<DurableP0Record>, CoreError> {
         self.outbox.list_p0_records()
+    }
+
+    /// Returns the number of active (un-acked) `P0` records currently retained in `redb`.
+    pub fn p0_active_count(&self) -> Result<u64, CoreError> {
+        self.outbox.p0_active_count()
+    }
+
+    /// Returns the total number of acknowledged & compacted `P0` records in `redb`.
+    pub fn p0_acked_count(&self) -> Result<u64, CoreError> {
+        self.outbox.p0_acked_count()
     }
 
     /// Returns the atomic count of spilled `P1` messages currently in `redb`.
@@ -300,30 +326,31 @@ impl PriorityEventBus {
         let _guard = self.p1_enqueue_gate.lock().await;
         let max_cap = self.p1_tx.max_capacity();
         let used = max_cap.saturating_sub(self.p1_tx.capacity());
-        let threshold_hit = used * 100 >= max_cap * self.config.p1_spill_threshold_pct;
+        let threshold_hit =
+            reaches_spill_threshold(used, max_cap, self.config.p1_spill_threshold_pct);
         let has_spill_backlog = self.p1_spill_len.load(Ordering::Acquire) > 0;
 
-        let _ = self.stage3_tx.send(msg.clone());
-
-        let spill_msg = if !threshold_hit && !has_spill_backlog {
-            match self.p1_tx.try_send(msg) {
-                Ok(()) => {
+        if !threshold_hit && !has_spill_backlog {
+            match self.p1_tx.try_reserve() {
+                Ok(permit) => {
+                    let _ = self.stage3_tx.send(msg.clone());
+                    permit.send(msg);
                     self.wakeup.notify_one();
                     return Ok(());
                 }
-                Err(TrySendError::Full(returned)) => returned,
+                Err(TrySendError::Full(_)) => {}
                 Err(TrySendError::Closed(_)) => {
                     return Err(CoreError::Transport("P1 channel closed".to_owned()));
                 }
             }
-        } else {
-            msg
-        };
+        }
 
         let outbox = self.outbox.clone();
         let max_spill = self.config.max_p1_spill_entries;
-        let seq = run_blocking(move || outbox.push_p1_spill(&spill_msg, max_spill)).await?;
+        let msg_for_db = msg.clone();
+        let seq = run_blocking(move || outbox.push_p1_spill(&msg_for_db, max_spill)).await?;
         self.p1_spill_len.fetch_add(1, Ordering::AcqRel);
+        let _ = self.stage3_tx.send(msg);
         warn!(
             seq,
             used, max_cap, "P1 channel reached spill threshold; spilled Medium message to redb WAL"
@@ -370,21 +397,86 @@ impl PriorityEventBus {
         }
     }
 
+    async fn await_pending_op(
+        &self,
+        rx: &mut BusReceivers,
+    ) -> Result<Option<BusMessage>, CoreError> {
+        let Some(op_ref) = rx.pending_op.as_mut() else {
+            return Ok(None);
+        };
+        // Await via `&mut` while keeping `rx.pending_op` intact so cancellation preserves the handle.
+        match op_ref {
+            PendingRecvOp::MarkP0Delivered { handle, .. } => {
+                let join_res = handle.await;
+                let Some(PendingRecvOp::MarkP0Delivered { mut msg, .. }) = rx.pending_op.take()
+                else {
+                    return Ok(None);
+                };
+                match join_res {
+                    Ok(Ok(())) => Ok(msg.take().map(|b| *b)),
+                    Ok(Err(err)) => {
+                        rx.pending_ready = msg.take().map(|b| *b);
+                        Err(err)
+                    }
+                    Err(err) => {
+                        rx.pending_ready = msg.take().map(|b| *b);
+                        Err(storage_err(format!("blocking redb task failed: {err}")))
+                    }
+                }
+            }
+            PendingRecvOp::PopSpilledP0(handle) => {
+                let join_res = handle.await;
+                rx.pending_op = None;
+                let popped = join_res
+                    .map_err(|err| storage_err(format!("blocking redb task failed: {err}")))??;
+                if popped.is_some() {
+                    self.p0_overflow_len.fetch_sub(1, Ordering::AcqRel);
+                }
+                Ok(popped)
+            }
+            PendingRecvOp::PopP1Spill(handle) => {
+                let join_res = handle.await;
+                rx.pending_op = None;
+                let popped = join_res
+                    .map_err(|err| storage_err(format!("blocking redb task failed: {err}")))??;
+                if popped.is_some() {
+                    self.p1_spill_len.fetch_sub(1, Ordering::AcqRel);
+                }
+                Ok(popped)
+            }
+        }
+    }
+
     async fn try_dequeue_prioritized(
         &self,
         rx: &mut BusReceivers,
     ) -> Result<Option<BusMessage>, CoreError> {
+        if let Some(msg) = rx.pending_ready.take() {
+            return Ok(Some(msg));
+        }
+
+        if rx.pending_op.is_some()
+            && let Some(msg) = self.await_pending_op(rx).await?
+        {
+            return Ok(Some(msg));
+        }
+
         if let Ok(item) = rx.p0_rx.try_recv() {
             let outbox = self.outbox.clone();
             let seq = item.seq;
-            run_blocking(move || outbox.mark_p0_delivered(seq)).await?;
-            return Ok(Some(item.msg));
+            let handle = tokio::task::spawn_blocking(move || outbox.mark_p0_delivered(seq));
+            rx.pending_op = Some(PendingRecvOp::MarkP0Delivered {
+                msg: Some(Box::new(item.msg)),
+                handle,
+            });
+            return self.await_pending_op(rx).await;
         }
 
         if self.p0_overflow_len.load(Ordering::Acquire) > 0 {
             let outbox = self.outbox.clone();
-            if let Some(msg) = run_blocking(move || outbox.pop_next_spilled_p0()).await? {
-                self.p0_overflow_len.fetch_sub(1, Ordering::AcqRel);
+            let handle = tokio::task::spawn_blocking(move || outbox.pop_next_spilled_p0());
+            rx.pending_op = Some(PendingRecvOp::PopSpilledP0(handle));
+            if let Some(msg) = self.await_pending_op(rx).await? {
                 return Ok(Some(msg));
             }
         }
@@ -395,8 +487,9 @@ impl PriorityEventBus {
 
         if self.p1_spill_len.load(Ordering::Acquire) > 0 {
             let outbox = self.outbox.clone();
-            if let Some(msg) = run_blocking(move || outbox.pop_p1_spill()).await? {
-                self.p1_spill_len.fetch_sub(1, Ordering::AcqRel);
+            let handle = tokio::task::spawn_blocking(move || outbox.pop_p1_spill());
+            rx.pending_op = Some(PendingRecvOp::PopP1Spill(handle));
+            if let Some(msg) = self.await_pending_op(rx).await? {
                 return Ok(Some(msg));
             }
         }
@@ -472,6 +565,13 @@ impl EventBus for PriorityEventBus {
     }
 }
 
+fn reaches_spill_threshold(used: usize, max_cap: usize, threshold_pct: usize) -> bool {
+    let used_128 = u128::try_from(used).unwrap_or(u128::MAX);
+    let cap_128 = u128::try_from(max_cap).unwrap_or(u128::MAX);
+    let pct_128 = u128::try_from(threshold_pct).unwrap_or(u128::MAX);
+    used_128 * 100 >= cap_128 * pct_128
+}
+
 fn normalize_priority(msg: &BusMessage) -> BusPriority {
     let required_floor = match &msg.payload {
         BusPayload::Halt(_) | BusPayload::ApprovalRequest(_) | BusPayload::ApprovalTicket(_) => {
@@ -505,4 +605,97 @@ where
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|err| storage_err(format!("blocking redb task failed: {err}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn reaches_spill_threshold_avoids_usize_multiplication_overflow() {
+        assert!(!reaches_spill_threshold(7, 10, 80));
+        assert!(reaches_spill_threshold(8, 10, 80));
+        assert!(reaches_spill_threshold(usize::MAX, usize::MAX, 80));
+        assert!(!reaches_spill_threshold(usize::MAX / 2, usize::MAX, 80));
+        assert!(!reaches_spill_threshold(
+            (usize::MAX / 10) * 8 + 3,
+            usize::MAX,
+            80
+        ));
+        assert!(reaches_spill_threshold(
+            (usize::MAX / 10) * 8 + 4,
+            usize::MAX,
+            80
+        ));
+    }
+
+    #[tokio::test]
+    async fn recv_cancelled_mid_mark_p0_delivered_preserves_and_delivers_alert() {
+        let dir = std::env::temp_dir().join(format!("ikshaka-bus-cancel-{}", Uuid::now_v7()));
+        let bus = Arc::new(
+            PriorityEventBus::open(BusConfig::with_channel_capacity(8), &dir).expect("open bus"),
+        );
+
+        let alert = BusMessage::new(
+            BusPriority::P0,
+            BusPayload::TelemetryShed {
+                dropped_count: 1,
+                reason: "critical-control-check".to_owned(),
+            },
+        );
+        let alert_id = alert.id;
+        bus.publish(alert).await.expect("publish P0");
+
+        // Hold the single redb write lock so `mark_p0_delivered` deterministically blocks.
+        let lock_db = Arc::clone(bus.outbox().database());
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let lock_holder = tokio::task::spawn_blocking(move || {
+            let write_txn = lock_db.begin_write().expect("begin write lock");
+            let _ = locked_tx.send(());
+            let _ = release_rx.blocking_recv();
+            drop(write_txn);
+        });
+        locked_rx.await.expect("write lock acquired");
+
+        // Interrupt `bus.recv()` while `mark_p0_delivered` is blocked on the redb write lock.
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let recv_bus = Arc::clone(&bus);
+        let racer = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                res = recv_bus.recv() => panic!("recv unexpectedly completed while DB write locked: {res:?}"),
+                _ = cancel_rx => {}
+            }
+        });
+
+        tokio::task::yield_now().await;
+        let _ = cancel_tx.send(());
+        racer.await.expect("racer task finished");
+
+        // Confirm the popped P0 message and JoinHandle were retained inside `pending_op`.
+        {
+            let guard = bus.receivers.lock().await;
+            assert!(matches!(
+                guard.pending_op,
+                Some(PendingRecvOp::MarkP0Delivered { .. })
+            ));
+        }
+
+        // Release the redb write lock and confirm the next `recv()` delivers the exact P0 alert.
+        let _ = release_tx.send(());
+        lock_holder.await.expect("lock holder finished");
+
+        let delivered = bus
+            .recv()
+            .await
+            .expect("recv after cancellation")
+            .expect("P0 message preserved");
+        assert_eq!(delivered.id, alert_id);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
