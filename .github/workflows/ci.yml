@@ -96,7 +96,7 @@ jobs:
               echo "ERROR: crates/ or src/ present without Cargo.toml in planning-only phase" >&2
               exit 1
             fi
-            if find . -maxdepth 5 -name '*.rs' -not -path './.git/*' | grep -q .; then
+            if [ -n "$(find . -maxdepth 5 -name '*.rs' -not -path './.git/*' -print -quit)" ]; then
               echo "ERROR: .rs files found in planning-only phase" >&2
               exit 1
             fi
@@ -455,10 +455,20 @@ jobs:
       - name: Provision Linux Tier 1 headless SOC tools
         if: runner.os == 'Linux'
         run: |
+          . /etc/os-release
+          ZEEK_REPO="xUbuntu_${VERSION_ID}"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+          curl -fsSL "https://download.opensuse.org/repositories/security:/zeek/${ZEEK_REPO}/Release.key" \
+            | gpg --dearmor \
+            | sudo tee /usr/share/keyrings/security-zeek.gpg > /dev/null
+          echo "deb [signed-by=/usr/share/keyrings/security-zeek.gpg] https://download.opensuse.org/repositories/security:/zeek/${ZEEK_REPO}/ /" \
+            | sudo tee /etc/apt/sources.list.d/security-zeek.list > /dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             dbus-x11 gnome-keyring suricata zeek bubblewrap redis-server \
             libssl-dev protobuf-compiler cmake
+          echo "/opt/zeek/bin" >> "$GITHUB_PATH"
 
       - name: Provision macOS Tier 1 headless SOC tools
         if: runner.os == 'macOS'
@@ -482,7 +492,10 @@ jobs:
       - name: Run Tier 1 tests (Linux headless dbus-run-session)
         if: runner.os == 'Linux'
         run: |
-          dbus-run-session -- bash -euo pipefail -c 'eval "$(printf "\n" | gnome-keyring-daemon --unlock --components=secrets)" && cargo nextest run --workspace --retries 0'
+          dbus-run-session -- bash -euo pipefail <<'DBUS_EOF'
+          eval "$(printf '\n' | gnome-keyring-daemon --unlock --components=secrets)"
+          cargo nextest run --workspace --retries 0
+          DBUS_EOF
 
       - name: Run Tier 1 tests (macOS / Windows)
         if: runner.os != 'Linux'
@@ -516,9 +529,19 @@ jobs:
 
       - name: Provision Tier 2 privileged Linux isolation & capture tooling
         run: |
+          . /etc/os-release
+          ZEEK_REPO="xUbuntu_${VERSION_ID}"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+          curl -fsSL "https://download.opensuse.org/repositories/security:/zeek/${ZEEK_REPO}/Release.key" \
+            | gpg --dearmor \
+            | sudo tee /usr/share/keyrings/security-zeek.gpg > /dev/null
+          echo "deb [signed-by=/usr/share/keyrings/security-zeek.gpg] https://download.opensuse.org/repositories/security:/zeek/${ZEEK_REPO}/ /" \
+            | sudo tee /etc/apt/sources.list.d/security-zeek.list > /dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bubblewrap iproute2 suricata zeek libssl-dev protobuf-compiler cmake
+          echo "/opt/zeek/bin" >> "$GITHUB_PATH"
 
       - name: Run Tier 2 privileged tests
         run: sudo -E env "PATH=$PATH" cargo nextest run --workspace --features ikshaka-bus/tier-privileged,ikshaka-storage/tier-privileged,ikshaka-policy/tier-privileged --retries 0
