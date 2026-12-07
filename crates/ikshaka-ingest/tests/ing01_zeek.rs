@@ -498,6 +498,99 @@ async fn zeek_json_dir_watches_all_logs_append_rotation_cursor_resume_and_skew()
 }
 
 #[tokio::test]
+async fn zeek_json_dir_rapid_concurrent_rename_and_truncate_rotation_emits_no_duplicates() {
+    let dir = TempDirGuard::new("zeek-rapid-rot");
+    let log_dir = dir.path().join("logs");
+    fs::create_dir_all(&log_dir).expect("create log dir");
+
+    let cursor_store = Arc::new(
+        CursorDedupStore::open(dir.path().join("cursors.redb"), 1024).expect("open cursor store"),
+    );
+    let now_epoch = Utc::now().timestamp() as f64;
+    let conn_path = log_dir.join("conn.log");
+    let dns_path = log_dir.join("dns.log");
+
+    // Seed initial long line (>128 bytes) so head_fingerprint is populated.
+    fs::write(
+        &conn_path,
+        format!(
+            "{{\"ts\":{now_epoch},\"uid\":\"Crapid-seed-conn\",\"id.orig_h\":\"10.42.0.15\",\"id.orig_p\":51000,\"id.resp_h\":\"203.0.113.77\",\"id.resp_p\":443,\"proto\":\"tcp\",\"service\":\"ssl\"}}\n"
+        ),
+    )
+    .expect("seed conn.log");
+    fs::write(
+        &dns_path,
+        format!(
+            "{{\"ts\":{now_epoch},\"uid\":\"Crapid-seed-dns\",\"id.orig_h\":\"10.42.0.15\",\"id.orig_p\":51001,\"id.resp_h\":\"198.51.100.53\",\"id.resp_p\":53,\"proto\":\"udp\",\"query\":\"seed.badactor.invalid\",\"answers\":[\"203.0.113.77\",\"198.51.100.88\"]}}\n"
+        ),
+    )
+    .expect("seed dns.log");
+
+    let src = ZeekSource::new(ZeekConfig {
+        transport: ZeekTransport::JsonDir(log_dir.clone()),
+        source_instance: "zeek-rapid-rot".to_owned(),
+        poll_interval: Duration::from_millis(1),
+        ..ZeekConfig::default()
+    })
+    .with_cursor_store(cursor_store);
+
+    src.start().await.expect("start ZeekSource");
+    let seed = poll_until_count(&src, 2, Duration::from_secs(3)).await;
+    assert_eq!(seed.len(), 2);
+
+    // Hammer rename-recreate and truncate-in-place rotations while 1ms scanner + notify run concurrently.
+    for idx in 0..25usize {
+        let uid_rot = format!("Crapid-rot-{idx:02}");
+        let rot_line = format!(
+            "{{\"ts\":{now_epoch},\"uid\":\"{uid_rot}\",\"id.orig_h\":\"10.42.0.30\",\"id.orig_p\":{},\"id.resp_h\":\"203.0.113.88\",\"id.resp_p\":80,\"proto\":\"tcp\"}}\n",
+            53000 + idx
+        );
+        fs::rename(&conn_path, log_dir.join(format!("conn.log.{idx}"))).expect("rename conn.log");
+        fs::write(&conn_path, &rot_line).expect("recreate conn.log");
+
+        let evs_rot = poll_until_count(&src, 1, Duration::from_secs(3)).await;
+        assert_eq!(evs_rot.len(), 1, "expected 1 event on rename iter {idx}");
+        assert_eq!(
+            evs_rot[0]
+                .network_tuple
+                .as_ref()
+                .and_then(|n| n.flow_id.as_deref()),
+            Some(uid_rot.as_str()),
+            "rename rotation iter {idx} must emit exact rotated uid without stale duplicates"
+        );
+
+        let uid_trunc = format!("Crapid-trunc-{idx:02}");
+        let trunc_line = format!(
+            "{{\"ts\":{now_epoch},\"uid\":\"{uid_trunc}\",\"id.orig_h\":\"10.42.0.31\",\"id.orig_p\":{},\"id.resp_h\":\"198.51.100.53\",\"id.resp_p\":53,\"proto\":\"udp\",\"query\":\"rot{idx}.badactor.invalid\"}}\n",
+            54000 + idx
+        );
+        fs::write(&dns_path, &trunc_line).expect("truncate dns.log");
+
+        let evs_trunc = poll_until_count(&src, 1, Duration::from_secs(3)).await;
+        assert_eq!(
+            evs_trunc.len(),
+            1,
+            "expected 1 event on truncate iter {idx}"
+        );
+        assert_eq!(
+            evs_trunc[0]
+                .network_tuple
+                .as_ref()
+                .and_then(|n| n.flow_id.as_deref()),
+            Some(uid_trunc.as_str()),
+            "truncate rotation iter {idx} must not receive duplicate rename event"
+        );
+    }
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        src.poll_batch(10).await.expect("poll trailing").is_empty(),
+        "no trailing duplicate events after rapid rotations"
+    );
+    src.stop().await;
+}
+
+#[tokio::test]
 async fn zeek_websocket_loopback_ws_and_mtls_wss_with_backpressure() {
     ensure_ring_crypto_provider();
     let dir = TempDirGuard::new("zeek-ws-tests");

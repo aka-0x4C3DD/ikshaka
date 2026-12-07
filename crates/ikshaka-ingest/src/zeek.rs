@@ -416,7 +416,7 @@ impl ZeekSource {
         );
         tailer.scan_once().await?;
 
-        let poll_interval = self.config.poll_interval.max(Duration::from_millis(20));
+        let poll_interval = self.config.poll_interval.max(Duration::from_millis(1));
         let healthy = Arc::clone(&self.healthy);
         let handle = tokio::spawn(async move {
             let _watcher_guard = watcher;
@@ -844,28 +844,32 @@ impl JsonDirTailer {
         let mut files = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
-            if is_eligible_zeek_log(&path)
-                && let Ok(meta) = entry.metadata().await
-                && meta.is_file()
-            {
-                files.push((path, meta));
+            if is_eligible_zeek_log(&path) {
+                files.push(path);
             }
         }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files.sort();
 
-        for (path, meta) in files {
-            if let Err(err) = self.tail_file(&path, &meta).await {
+        for path in files {
+            if let Err(err) = self.tail_file(&path).await {
                 warn!("tail Zeek log `{}` failed: {err}", path.display());
             }
         }
         Ok(())
     }
 
-    async fn tail_file(
-        &mut self,
-        path: &Path,
-        meta: &std::fs::Metadata,
-    ) -> Result<(), IngestError> {
+    async fn tail_file(&mut self, path: &Path) -> Result<(), IngestError> {
+        // Open once and read fstat + header + content from the same fd so rename rotation cannot TOCTOU.
+        let mut file = match tokio::fs::File::open(path).await {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        let meta = file.metadata().await?;
+        if !meta.is_file() {
+            return Ok(());
+        }
+
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -884,7 +888,7 @@ impl JsonDirTailer {
         }
 
         let current_head = if file_len > 0 {
-            read_first_line_fingerprint(path).await?
+            read_first_line_fingerprint_from_file(&mut file).await?
         } else {
             None
         };
@@ -945,7 +949,6 @@ impl JsonDirTailer {
         }
 
         let log_hint = ZeekLogKind::from_path(path);
-        let mut file = tokio::fs::File::open(path).await?;
         file.seek(SeekFrom::Start(state.offset)).await?;
 
         let mut buf = Vec::new();
@@ -975,10 +978,9 @@ impl JsonDirTailer {
                     }
                 }
                 state.offset = state.offset.saturating_add(complete.len() as u64);
-                file.seek(SeekFrom::Start(state.offset)).await?;
 
                 if state.head_fingerprint.is_none()
-                    && let Some(fp) = read_first_line_fingerprint(path).await?
+                    && let Some(fp) = read_first_line_fingerprint_from_file(&mut file).await?
                 {
                     state.head_fingerprint = Some(fp);
                     if let Some(store) = &self.cursor_store {
@@ -989,6 +991,7 @@ impl JsonDirTailer {
                         }
                     }
                 }
+                file.seek(SeekFrom::Start(state.offset)).await?;
                 if let Some(store) = &self.cursor_store {
                     let ok = cursor_off_key(&self.source_instance, &file_name, state.generation);
                     store.advance_cursor(&ok, state.offset)?;
@@ -1080,8 +1083,10 @@ fn cursor_ino_key(instance: &str, file_name: &str, generation: u64) -> String {
     format!("zeek:{instance}:{file_name}:g{generation}:ino")
 }
 
-async fn read_first_line_fingerprint(path: &Path) -> Result<Option<u64>, IngestError> {
-    let mut file = tokio::fs::File::open(path).await?;
+async fn read_first_line_fingerprint_from_file(
+    file: &mut tokio::fs::File,
+) -> Result<Option<u64>, IngestError> {
+    file.seek(SeekFrom::Start(0)).await?;
     let mut sample = [0u8; 128];
     let n = file.read(&mut sample).await?;
     if n == 0 {
