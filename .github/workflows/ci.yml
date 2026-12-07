@@ -540,11 +540,26 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/security-zeek.list > /dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bubblewrap iproute2 suricata zeek libssl-dev protobuf-compiler cmake
+            dbus-x11 gnome-keyring bubblewrap iproute2 suricata zeek \
+            libssl-dev protobuf-compiler cmake
           echo "/opt/zeek/bin" >> "$GITHUB_PATH"
 
       - name: Run Tier 2 privileged tests
-        run: sudo -E env "PATH=$PATH" cargo nextest run --workspace --features ikshaka-bus/tier-privileged,ikshaka-storage/tier-privileged,ikshaka-policy/tier-privileged --retries 0
+        run: |
+          sudo env \
+            "PATH=$PATH" \
+            "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            "RUSTUP_TOOLCHAIN=1.100.1" \
+            bash -euo pipefail <<'TIER2_EOF'
+          TMP_XDG="$(mktemp -d)"
+          trap 'rm -rf "$TMP_XDG"' EXIT
+          export XDG_DATA_HOME="$TMP_XDG"
+          dbus-run-session -- bash -euo pipefail <<'DBUS_EOF'
+          eval "$(printf '\n' | gnome-keyring-daemon --unlock --components=secrets)"
+          cargo nextest run --workspace --features ikshaka-bus/tier-privileged,ikshaka-storage/tier-privileged,ikshaka-policy/tier-privileged --retries 0
+          DBUS_EOF
+          TIER2_EOF
 
   tier-3-live-byo-gate:
     name: Tier 3 Live BYO Lab Readiness & Qualification Gate
