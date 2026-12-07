@@ -54,6 +54,39 @@ impl Drop for TempDirGuard {
 }
 
 #[cfg(unix)]
+struct ShortSocketDirGuard {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl ShortSocketDirGuard {
+    fn new(prefix: &str) -> Self {
+        let hex8 = &Uuid::now_v7().simple().to_string()[..8];
+        let candidate = PathBuf::from(format!("/tmp/{prefix}-{hex8}"));
+        let path = match fs::create_dir_all(&candidate) {
+            Ok(()) => candidate,
+            Err(_) => {
+                let fallback = std::env::temp_dir().join(format!("{prefix}-{hex8}"));
+                fs::create_dir_all(&fallback).expect("create fallback short socket dir");
+                fallback
+            }
+        };
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShortSocketDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(unix)]
 fn crate_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -967,8 +1000,14 @@ async fn zeek_zeromq_pub_sub_loopback_delivery() {
 #[cfg(unix)]
 #[tokio::test]
 async fn zeek_zeromq_ipc_pub_sub_loopback_delivery() {
-    let dir = TempDirGuard::new("zeek-zmq-ipc");
-    let ipc_endpoint = format!("ipc://{}", dir.path().join("zeek-pub.sock").display());
+    let dir = ShortSocketDirGuard::new("ikz");
+    let sock_path = dir.path().join("z.sock");
+    assert!(
+        sock_path.as_os_str().len() < 100,
+        "socket path `{}` must stay well under macOS SUN_LEN",
+        sock_path.display()
+    );
+    let ipc_endpoint = format!("ipc://{}", sock_path.display());
     let mut pub_sock = PubSocket::new();
     let mut monitor = pub_sock.monitor();
     pub_sock
