@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
@@ -28,6 +28,7 @@ const ENTRY_MANIFEST: &str = "manifest.json";
 const ENTRY_SUMMARY: &str = "system_summary.json";
 const ENTRY_VERBOSE_LOGS: &str = "verbose_logs.jsonl";
 const ARCHIVE_FILE_MODE: u32 = 0o644;
+#[cfg(unix)]
 const EXPORT_FILE_MODE: u32 = 0o600;
 
 /// Dual-pass diagnostic scrubber (`DIAG-01`, §6.4) removing secrets, internal IPs/hostnames,
@@ -559,6 +560,7 @@ fn encode_archive(
             let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
             let options = SimpleFileOptions::default()
                 .compression_method(CompressionMethod::Deflated)
+                .system(zip::System::Unix)
                 .unix_permissions(ARCHIVE_FILE_MODE);
             for (name, data) in entries {
                 writer
@@ -1161,11 +1163,4 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
-}
-
-/// Checks if a set of names is disjoint/safe helper for tests or manifests.
-#[allow(dead_code)]
-fn _reserved_names_check(names: &[&str]) -> bool {
-    let set: HashSet<&str> = names.iter().copied().collect();
-    set.len() == names.len()
 }

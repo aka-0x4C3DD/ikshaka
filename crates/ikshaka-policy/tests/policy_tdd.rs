@@ -1411,7 +1411,7 @@ fn adversarial_edge_cases_entropy_ssrf_obfuscation_openui_and_human_reset() {
     ));
 }
 
-#[cfg(feature = "tier-privileged")]
+#[cfg(all(unix, feature = "tier-privileged"))]
 #[test]
 fn tier2_privileged_export_enforces_nofollow_and_mode_0600_even_under_elevated_uid() {
     let exporter = PolicyDiagnosticExporter::new().unwrap();
