@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
-use chrono::Utc;
 use ikshaka_core::{
     ApprovalRequest, ApprovalScope, ApprovalTicket, ArtifactManifest, CoreError, EntityKind,
     EntityRef, EventEnvelope, MediaKind, RedactionCounts, RedactionState,
@@ -1168,7 +1167,7 @@ impl HybridEgressGate {
                         reason: "approval request does not match artifact SHA-256".to_owned(),
                     });
                 }
-                tick.verify_binding(req, Utc::now())
+                self.approval_gate.consume_ticket_sync(req, tick)
             }
             MediaKind::Pcap
             | MediaKind::BinaryExecutable

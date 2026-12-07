@@ -20,10 +20,10 @@ use ikshaka_policy::{
     ActionPolicyContext, AtomicKillSwitch, ContainmentCoordinator, DiagnosticBundleBuilder,
     DiagnosticScrubber, EgressPolicyConfig, HybridEgressGate, MAX_OPENUI_NESTING_DEPTH,
     OpenUiPolicyFilter, PolicyApprovalGate, PolicyDecision, PolicyDiagnosticExporter,
-    ProtectedAssets, PseudonymKind, SecretScrubber, SecurityProfileEngine, SessionPseudonymizer,
-    frame_untrusted_rss, frame_untrusted_telemetry, resolve_and_pin_socket_addr, shannon_entropy,
-    strip_ansi_and_control, validate_connect_addrs, validate_egress_ip, validate_egress_url,
-    validate_redirect_hop, xml_escape,
+    ProtectedAssets, PseudonymKind, RuntimePolicyAttestation, SecretScrubber,
+    SecurityProfileEngine, SessionPseudonymizer, frame_untrusted_rss, frame_untrusted_telemetry,
+    resolve_and_pin_socket_addr, shannon_entropy, strip_ansi_and_control, validate_connect_addrs,
+    validate_egress_ip, validate_egress_url, validate_redirect_hop, xml_escape,
 };
 use tar::Archive;
 use url::Url;
@@ -841,10 +841,20 @@ fn sec01_hybrid_redaction_pseudonymizer_entropy_and_raw_blob_image_gate() {
             )
             .is_err()
     );
-    // Allowed only when BOTH OCR/EXIF-strip == true AND valid AllowOnce ticket!
+    // Allowed only when BOTH OCR/EXIF-strip == true AND valid unconsumed, unrevoked AllowOnce ticket!
     hybrid_gate
         .validate_hybrid_artifact_egress(&img_manifest, Some(&img_req), Some(&img_ticket), true)
         .unwrap();
+    // Replay of the same AllowOnce image ticket must fail closed (ApprovalDenied).
+    assert!(matches!(
+        hybrid_gate.validate_hybrid_artifact_egress(
+            &img_manifest,
+            Some(&img_req),
+            Some(&img_ticket),
+            true
+        ),
+        Err(CoreError::ApprovalDenied { .. })
+    ));
 }
 
 #[test]
@@ -1560,15 +1570,13 @@ async fn verifier_regressions_filehash_envelope_fields_ttl_mismatch_and_sql_whit
     assert!(hybrid.validate_hybrid_envelope_egress(&leak_flow).is_err());
 
     // 2. ContainmentCoordinator rejects intent.ttl_secs drift vs ApprovalRequest ttl_secs
-    let coord = ContainmentCoordinator::new(gate, kill);
+    let coord = ContainmentCoordinator::new(gate.clone(), kill.clone());
     let act = RecordingFirewallActuator::new(true, 0);
     let ttl_req = ApprovalRequest::new(
         "containment.block_ip",
         serde_json::json!({
             "ip": "203.0.113.42",
-            "ttl_secs": 300,
-            "calibrated": true,
-            "confidence": 0.96
+            "ttl_secs": 300
         }),
         "203.0.113.42",
         "sess-ttl",
@@ -1579,6 +1587,12 @@ async fn verifier_regressions_filehash_envelope_fields_ttl_mismatch_and_sql_whit
         now + TimeDelta::minutes(5),
     )
     .unwrap();
+    let attestation = RuntimePolicyAttestation {
+        stage1_calibrated: true,
+        stage1_confidence: Some(0.96),
+        system1_degraded: false,
+        tenant_scope: "prod".to_owned(),
+    };
 
     for bad_ttl in [Some(86_400), None] {
         let bad_intent = ContainmentIntent {
@@ -1594,7 +1608,13 @@ async fn verifier_regressions_filehash_envelope_fields_ttl_mismatch_and_sql_whit
         assert!(
             matches!(
                 coord
-                    .execute_containment(&act, &bad_intent, &ttl_req, None)
+                    .execute_containment_with_attestation(
+                        &act,
+                        &bad_intent,
+                        &ttl_req,
+                        None,
+                        Some(&attestation)
+                    )
                     .await,
                 Err(CoreError::TicketMismatch { .. })
             ),
@@ -1602,7 +1622,7 @@ async fn verifier_regressions_filehash_envelope_fields_ttl_mismatch_and_sql_whit
         );
     }
 
-    // Matching TTL succeeds autonomously under Balanced
+    // Matching TTL succeeds autonomously under Balanced with Rust attestation
     let ok_intent = ContainmentIntent {
         intent_id: Uuid::now_v7(),
         actuator_kind: ActuatorKind::HostFirewall,
@@ -1614,7 +1634,7 @@ async fn verifier_regressions_filehash_envelope_fields_ttl_mismatch_and_sql_whit
         ticket_id: None,
     };
     let ok_res = coord
-        .execute_containment(&act, &ok_intent, &ttl_req, None)
+        .execute_containment_with_attestation(&act, &ok_intent, &ttl_req, None, Some(&attestation))
         .await
         .unwrap();
     assert_eq!(ok_res.outcome, ContainmentOutcome::Applied);
@@ -1666,6 +1686,314 @@ async fn verifier_regressions_filehash_envelope_fields_ttl_mismatch_and_sql_whit
     filter
         .filter_effects(&mut benign_ir, SecurityProfile::Balanced)
         .expect("benign SELECT with deleted_at identifier must pass");
+}
+
+#[tokio::test]
+async fn teamwork_defects_2_3_4_14a_14c_strict_tdd() {
+    let now = Utc::now();
+    let kill = Arc::new(AtomicKillSwitch::new());
+    let gate = Arc::new(PolicyApprovalGate::new(
+        SecurityProfile::Balanced,
+        ProtectedAssets::default(),
+        kill.clone(),
+    ));
+
+    // Defect #2: Revoked image AllowOnce ticket fails closed via consume_ticket_sync
+    let hybrid = HybridEgressGate::new(gate.clone());
+    let img_manifest = ArtifactManifest {
+        artifact_id: ArtifactId::from_bytes(b"img-rev"),
+        media_kind: MediaKind::Image,
+        mime_type: "image/png".to_owned(),
+        byte_len: 128,
+        created_at: now,
+        metadata: BTreeMap::new(),
+        keyframe_refs: vec![],
+        bounded_preview: None,
+    };
+    let mut img_req = ApprovalRequest::new(
+        "egress.hybrid_image",
+        serde_json::json!({"artifact_id": img_manifest.artifact_id.as_str()}),
+        img_manifest.artifact_id.as_str(),
+        "sess-img-rev",
+        BlastRadiusTier::HighImpact,
+        "none",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .unwrap();
+    img_req.artifact_sha256 = Some(img_manifest.artifact_id.clone());
+    let revoked_img_ticket = gate
+        .issue_human_ticket(
+            &img_req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .unwrap();
+    gate.revoke_ticket(revoked_img_ticket.ticket_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        hybrid.validate_hybrid_artifact_egress(
+            &img_manifest,
+            Some(&img_req),
+            Some(&revoked_img_ticket),
+            true
+        ),
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+
+    // Defect #3: ContainmentCoordinator checks intent.ticket_id, None vs Some ttl_secs, and 1:1 parameters
+    let coord = ContainmentCoordinator::new(gate.clone(), kill.clone());
+    let act = RecordingFirewallActuator::new(true, 0);
+
+    // 3a. None vs Some ttl_secs mismatch (request omits ttl_secs, intent sets Some(300))
+    let no_ttl_req = ApprovalRequest::new(
+        "containment.block_ip",
+        serde_json::json!({"ip": "203.0.113.55", "action": "drop"}),
+        "203.0.113.55",
+        "sess-p3",
+        BlastRadiusTier::HighImpact,
+        "remove rule",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .unwrap();
+    let t_no_ttl = gate
+        .issue_human_ticket(
+            &no_ttl_req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .unwrap();
+    let intent_added_ttl = ContainmentIntent {
+        intent_id: Uuid::now_v7(),
+        actuator_kind: ActuatorKind::HostFirewall,
+        operation_kind: "containment.block_ip".to_owned(),
+        target: "203.0.113.55".to_owned(),
+        ttl_secs: Some(300),
+        rollback_token: "rb-1".to_owned(),
+        parameters: BTreeMap::from([("action".to_owned(), "drop".to_owned())]),
+        ticket_id: Some(t_no_ttl.ticket_id),
+    };
+    assert!(matches!(
+        coord
+            .execute_containment(&act, &intent_added_ttl, &no_ttl_req, Some(&t_no_ttl))
+            .await,
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    // 3b. intent.ticket_id mismatch fails closed
+    let intent_wrong_tid = ContainmentIntent {
+        ttl_secs: None,
+        ticket_id: Some(Uuid::now_v7()),
+        ..intent_added_ttl.clone()
+    };
+    assert!(matches!(
+        coord
+            .execute_containment(&act, &intent_wrong_tid, &no_ttl_req, Some(&t_no_ttl))
+            .await,
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    // 3c. Parameter smuggling (extra key) and parameter omission fail closed
+    let intent_smuggled = ContainmentIntent {
+        ttl_secs: None,
+        ticket_id: Some(t_no_ttl.ticket_id),
+        parameters: BTreeMap::from([
+            ("action".to_owned(), "drop".to_owned()),
+            ("smuggled".to_owned(), "evil".to_owned()),
+        ]),
+        ..intent_added_ttl.clone()
+    };
+    assert!(matches!(
+        coord
+            .execute_containment(&act, &intent_smuggled, &no_ttl_req, Some(&t_no_ttl))
+            .await,
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    let intent_omitted = ContainmentIntent {
+        ttl_secs: None,
+        ticket_id: Some(t_no_ttl.ticket_id),
+        parameters: BTreeMap::new(),
+        ..intent_added_ttl
+    };
+    assert!(matches!(
+        coord
+            .execute_containment(&act, &intent_omitted, &no_ttl_req, Some(&t_no_ttl))
+            .await,
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    // 3d. Sub-object `"parameters"` 1:1 binding
+    let sub_req = ApprovalRequest::new(
+        "containment.block_ip",
+        serde_json::json!({
+            "target": "203.0.113.56",
+            "ttl_secs": 120,
+            "parameters": {"proto": "tcp", "chain": "input"}
+        }),
+        "203.0.113.56",
+        "sess-sub",
+        BlastRadiusTier::HighImpact,
+        "remove rule",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .unwrap();
+    let t_sub = gate
+        .issue_human_ticket(
+            &sub_req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .unwrap();
+    let bad_sub_intent = ContainmentIntent {
+        intent_id: Uuid::now_v7(),
+        actuator_kind: ActuatorKind::HostFirewall,
+        operation_kind: "containment.block_ip".to_owned(),
+        target: "203.0.113.56".to_owned(),
+        ttl_secs: Some(120),
+        rollback_token: "rb-sub".to_owned(),
+        parameters: BTreeMap::from([("proto".to_owned(), "udp".to_owned())]),
+        ticket_id: Some(t_sub.ticket_id),
+    };
+    assert!(matches!(
+        coord
+            .execute_containment(&act, &bad_sub_intent, &sub_req, Some(&t_sub))
+            .await,
+        Err(CoreError::TicketMismatch { .. })
+    ));
+    let ok_sub_intent = ContainmentIntent {
+        parameters: BTreeMap::from([
+            ("proto".to_owned(), "tcp".to_owned()),
+            ("chain".to_owned(), "input".to_owned()),
+        ]),
+        ..bad_sub_intent
+    };
+    let applied_sub = coord
+        .execute_containment(&act, &ok_sub_intent, &sub_req, Some(&t_sub))
+        .await
+        .unwrap();
+    assert_eq!(applied_sub.outcome, ContainmentOutcome::Applied);
+
+    // Defect #4: Untrusted JSON calibration injection NEVER grants AllowAutonomous
+    let injected_req = ApprovalRequest::new(
+        "containment.block_ip",
+        serde_json::json!({
+            "ip": "203.0.113.99",
+            "ttl_secs": 300,
+            "calibrated": true,
+            "stage1_calibrated": true,
+            "confidence": 0.99,
+            "tenant_scope": "canary"
+        }),
+        "203.0.113.99",
+        "sess-inj",
+        BlastRadiusTier::LowReversible,
+        "remove nft rule",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .unwrap();
+    assert!(
+        gate.evaluate(&injected_req).await.unwrap().is_none(),
+        "untrusted JSON calibration flags must NEVER unlock autonomous containment"
+    );
+
+    // Rust-attested RuntimePolicyAttestation unlocks AllowAutonomous under Balanced
+    let auto_ticket = gate
+        .evaluate_with_attestation(
+            &injected_req,
+            &RuntimePolicyAttestation {
+                stage1_calibrated: true,
+                stage1_confidence: Some(0.95),
+                system1_degraded: false,
+                tenant_scope: "prod".to_owned(),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("calibrated attestation must authorize LowReversible");
+    assert_eq!(auto_ticket.operator_id, "policy:autonomous");
+
+    // Forged external ticket claiming operator_id == "policy:autonomous" fails closed
+    let gate_other = PolicyApprovalGate::new(
+        SecurityProfile::Balanced,
+        ProtectedAssets::default(),
+        kill.clone(),
+    );
+    assert!(matches!(
+        gate_other.verify_ticket(&injected_req, &auto_ticket).await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+
+    // Forged external ticket with non-human operator_id ("hermes-agent") fails closed
+    let non_human_ticket = ApprovalTicket::issue(
+        &injected_req,
+        ApprovalScope::AllowOnce,
+        now + TimeDelta::minutes(5),
+        "hermes-agent",
+        now,
+    )
+    .unwrap();
+    assert!(matches!(
+        gate.verify_ticket(&injected_req, &non_human_ticket).await,
+        Err(CoreError::PolicyViolation { .. })
+    ));
+
+    // TicketLedger prunes expired entries on ledger writes
+    let short_req = ApprovalRequest::new(
+        "containment.block_ip",
+        serde_json::json!({"ip": "203.0.113.70"}),
+        "203.0.113.70",
+        "sess-prune",
+        BlastRadiusTier::HighImpact,
+        "remove rule",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::seconds(5),
+    )
+    .unwrap();
+    let short_ticket = gate
+        .issue_human_ticket(
+            &short_req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::seconds(1),
+            "operator-alice",
+        )
+        .unwrap();
+    gate.revoke_ticket(short_ticket.ticket_id).await.unwrap();
+    let (issued_before, revoked_before, _, _) = gate.ledger_counts();
+    assert!(issued_before >= 1 && revoked_before >= 1);
+    gate.prune_expired_at(now + TimeDelta::seconds(10));
+    let (issued_after, revoked_after, _, _) = gate.ledger_counts();
+    assert!(issued_after < issued_before && revoked_after < revoked_before);
+
+    // Defect #14c: DiagnosticScrubber::scrub_summary scrubs os and arch & verifies no residual leaks
+    let mut scrubber = DiagnosticScrubber::new().unwrap();
+    let dirty_summary = DiagnosticSummary {
+        app_version: "0.1.0-sk-live1234567890".to_owned(),
+        os: "linux-10.0.0.5".to_owned(),
+        arch: "x86_64-ghp_1234567890abcdef".to_owned(),
+        deployment_topology: DeploymentTopology::HybridEdgeCloud,
+        security_profile: SecurityProfile::Balanced,
+        stage1_backend: "Kev-4B".to_owned(),
+        active_connectors: vec![],
+        degraded_components: vec![],
+        generated_at: now,
+    };
+    let (clean_summary, _) = scrubber.scrub_summary(&dirty_summary).unwrap();
+    assert!(!clean_summary.app_version.contains("sk-live1234567890"));
+    assert!(!clean_summary.os.contains("10.0.0.5"));
+    assert!(!clean_summary.arch.contains("ghp_1234567890abcdef"));
 }
 
 #[cfg(all(unix, feature = "tier-privileged"))]

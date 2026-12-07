@@ -84,6 +84,14 @@ impl DiagnosticScrubber {
         out.app_version = ver;
         merge_counts(&mut total, &c);
 
+        let (os, c) = self.scrub_text(&out.os);
+        out.os = os;
+        merge_counts(&mut total, &c);
+
+        let (arch, c) = self.scrub_text(&out.arch);
+        out.arch = arch;
+        merge_counts(&mut total, &c);
+
         let (backend, c) = self.scrub_text(&out.stage1_backend);
         out.stage1_backend = backend;
         merge_counts(&mut total, &c);
@@ -99,6 +107,9 @@ impl DiagnosticScrubber {
             merge_counts(&mut total, &c);
         }
 
+        verify_no_residual_leaks(&out.app_version)?;
+        verify_no_residual_leaks(&out.os)?;
+        verify_no_residual_leaks(&out.arch)?;
         verify_no_residual_leaks(&out.stage1_backend)?;
         for item in &out.active_connectors {
             verify_no_residual_leaks(item)?;

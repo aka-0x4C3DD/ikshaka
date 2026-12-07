@@ -19,12 +19,12 @@ pub use framing::{
     resolve_and_pin_socket_addr, strip_ansi_and_control, validate_connect_addrs,
     validate_egress_ip, validate_egress_url, validate_redirect_hop, xml_escape,
 };
-pub use gate::{
-    AtomicKillSwitch, ContainmentCoordinator, PolicyApprovalGate, validate_human_operator_id,
-};
+pub use gate::{AtomicKillSwitch, ContainmentCoordinator, PolicyApprovalGate};
+pub use ikshaka_core::validate_human_operator_id;
 pub use profile::{
     ActionPolicyContext, BALANCED_CONFIDENCE_FLOOR, BALANCED_MAX_TTL_SECS,
-    FLEXIBLE_CONFIDENCE_FLOOR, PolicyDecision, ProtectedAssets, SecurityProfileEngine,
+    FLEXIBLE_CONFIDENCE_FLOOR, PolicyDecision, ProtectedAssets, RuntimePolicyAttestation,
+    SecurityProfileEngine,
 };
 pub use redaction::{
     HybridEgressGate, PseudonymKind, RedactedHybridPayload, SecretScrubber, SessionPseudonymizer,

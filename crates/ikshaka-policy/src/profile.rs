@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ikshaka_core::{ApprovalRequest, ApprovalScope, BlastRadiusTier, CoreError, SecurityProfile};
-use uuid::Uuid;
 
 /// Calibrated confidence floor for autonomous low-blast containment under `Balanced`.
 pub const BALANCED_CONFIDENCE_FLOOR: f64 = 0.92;
@@ -197,6 +196,27 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Rust-verified Stage 1 calibration, health, and tenant-enclave attestation
+/// supplied by `ikshakad` / `ikshaka-triage` (never sourced from untrusted JSON arguments).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuntimePolicyAttestation {
+    pub stage1_calibrated: bool,
+    pub stage1_confidence: Option<f64>,
+    pub system1_degraded: bool,
+    pub tenant_scope: String,
+}
+
+impl Default for RuntimePolicyAttestation {
+    fn default() -> Self {
+        Self {
+            stage1_calibrated: false,
+            stage1_confidence: None,
+            system1_degraded: false,
+            tenant_scope: "prod".to_owned(),
+        }
+    }
+}
+
 /// Inputs evaluated by `SecurityProfileEngine` per `threat-model.md` §4.1.
 #[derive(Debug, Clone)]
 pub struct ActionPolicyContext {
@@ -293,25 +313,13 @@ impl ActionPolicyContext {
     }
 
     /// Derives an `ActionPolicyContext` from a Rust-grounded `ApprovalRequest`.
+    ///
+    /// Privilege-granting Stage 1 calibration, confidence, health, and tenant-scope fields
+    /// are NEVER read from untrusted `request.canonical_arguments` JSON; they stay fail-closed
+    /// unless explicitly supplied via `with_attestation` from trusted Rust state.
     pub fn from_approval_request(request: &ApprovalRequest) -> Self {
         let obj = request.canonical_arguments.as_object();
         let ttl_secs = obj.and_then(|m| m.get("ttl_secs")).and_then(|v| v.as_u64());
-        let stage1_calibrated = obj
-            .and_then(|m| m.get("stage1_calibrated").or_else(|| m.get("calibrated")))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let stage1_confidence = obj
-            .and_then(|m| m.get("stage1_confidence").or_else(|| m.get("confidence")))
-            .and_then(|v| v.as_f64());
-        let system1_degraded = obj
-            .and_then(|m| m.get("system1_degraded"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let tenant_scope = obj
-            .and_then(|m| m.get("tenant_scope"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("prod")
-            .to_owned();
         let allow_always_requested = obj
             .and_then(|m| m.get("allow_always"))
             .and_then(|v| v.as_bool())
@@ -328,19 +336,28 @@ impl ActionPolicyContext {
         Self {
             operation_kind: request.operation_kind.clone(),
             target: request.target.clone(),
-            tenant_scope,
+            tenant_scope: "prod".to_owned(),
             blast_radius: request.blast_radius,
             ttl_secs,
             has_rollback,
             is_external_egress: is_external_egress_op(&op_lower),
             is_suppression_or_whitelist: is_suppression_op(&op_lower),
             is_extension_install: is_extension_install_op(&op_lower),
-            stage1_calibrated,
-            stage1_confidence,
-            system1_degraded,
+            stage1_calibrated: false,
+            stage1_confidence: None,
+            system1_degraded: false,
             read_rate_exceeded,
             allow_always_requested,
         }
+    }
+
+    /// Attaches Rust-verified `RuntimePolicyAttestation` signals.
+    pub fn with_attestation(mut self, attestation: &RuntimePolicyAttestation) -> Self {
+        self.stage1_calibrated = attestation.stage1_calibrated;
+        self.stage1_confidence = attestation.stage1_confidence;
+        self.system1_degraded = attestation.system1_degraded;
+        self.tenant_scope = attestation.tenant_scope.clone();
+        self
     }
 }
 
@@ -378,9 +395,6 @@ pub enum PolicyDecision {
     AllowAutonomous {
         scope: ApprovalScope,
         reason: String,
-    },
-    AllowByScopedTicket {
-        ticket_id: Uuid,
     },
     RequireHumanApproval {
         allow_always_allowed: bool,
