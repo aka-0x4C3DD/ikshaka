@@ -48,4 +48,3 @@ lancedb = "0.42.1"
 
 [workspace.lints.cargo]
 unused_workspace_dependencies = "allow"
-
