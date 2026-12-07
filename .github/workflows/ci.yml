@@ -498,6 +498,24 @@ jobs:
           if ($proc.ExitCode -ne 0) {
             throw "Suricata MSI install failed with exit code $($proc.ExitCode)"
           }
+          $npcapUrl = "https://npcap.com/dist/npcap-1.80.exe"
+          $npcapExe = Join-Path $env:RUNNER_TEMP "npcap-1.80.exe"
+          $npcapDir = Join-Path $env:RUNNER_TEMP "npcap-dll"
+          Invoke-WebRequest -Uri $npcapUrl -OutFile $npcapExe
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+          if (-not $sevenZip) {
+            $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          }
+          & $sevenZip -y x "-o$npcapDir" $npcapExe wpcap_x64.dll Packet_x64.dll | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Npcap DLL extraction failed with exit code $LASTEXITCODE"
+          }
+          Copy-Item (Join-Path $npcapDir "wpcap_x64.dll") "C:\Program Files\Suricata\wpcap.dll" -Force
+          Copy-Item (Join-Path $npcapDir "Packet_x64.dll") "C:\Program Files\Suricata\Packet.dll" -Force
+          & "C:\Program Files\Suricata\suricata.exe" -V
+          if ($LASTEXITCODE -ne 0) {
+            throw "Suricata smoke check failed with exit code $LASTEXITCODE"
+          }
           "C:\Program Files\Suricata" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           choco install protoc cmake -y
 
