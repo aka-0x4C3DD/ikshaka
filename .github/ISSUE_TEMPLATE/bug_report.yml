@@ -6,8 +6,6 @@ body:
   - type: markdown
     attributes:
       value: |
-        > **Planning-Only Notice (`M1–M7`):** Ikshaka currently contains planning, architecture, threat-model, contributor, and CI/OBS scaffolding only (zero application runtime code until Phase 0).
-        >
         > **Strict Security & Redaction Policy (R3):**
         > - Ikshaka **never** calls `api.github.com` and **never** stores or embeds GitHub tokens. Diagnostic bundles are exported locally only.
         > - **NEVER** paste live API keys (`KEV_API_KEY`, `SEMIF_API_KEY`, `TYPESAFE_API_KEY`, `ghp_`, `sk-`, `AKIA`), private keys, internal RFC1918/ULA IPs or internal hostnames, PCAPs, `ArtifactVault` blobs, or unscrubbed `verbose_logs.jsonl` lines into a public issue.
@@ -17,8 +15,8 @@ body:
     id: app_version
     attributes:
       label: "Application Version"
-      description: "Ikshaka version or planning commit/ref (pre-filled automatically by the R3 DiagnosticPreview URL builder)."
-      placeholder: "0.1.0 (or planning-only)"
+      description: "Ikshaka version or commit/ref (pre-filled automatically by the R3 DiagnosticPreview URL builder)."
+      placeholder: "0.1.0 (or commit SHA)"
     validations:
       required: true
 

@@ -3,8 +3,8 @@
 Thank you for contributing to **Ikshaka**. Before opening a branch, issue, or pull request, please read this guide and [`GEMINI.md`](GEMINI.md).
 
 > [!IMPORTANT]
-> **Planning-Only Repository Status (`M1–M7`) — Zero Application Runtime Code Yet.**
-> Ikshaka is currently in its planning, architecture, threat-modeling, contributor-documentation, and CI/OBS scaffolding phase. `Cargo.toml`, `Cargo.lock`, `crates/`, `src/`, and `*.rs` files are **intentionally absent and enforced as forbidden by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)** until Phase 0 implementation is explicitly authorized in [`docs/plan.md`](docs/plan.md).
+> **Phase 0 Implementation Active (`feat/phase-0-foundation`).**
+> Planning milestones `M1–M7` are complete (`main @ a46121c`). Phase 0 is now actively implementing the Rust workspace (`Cargo.toml`, `deny.toml`), `ikshaka-core`, `ikshaka-bus`, `ikshaka-storage`, and `ikshaka-policy` per [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) and [`docs/plan.md`](docs/plan.md).
 
 ---
 
@@ -29,14 +29,12 @@ Thank you for contributing to **Ikshaka**. Before opening a branch, issue, or pu
 
 ## 2. Development Environments & Toolchains
 
-### 2.1 Planning-Phase Tools (Active Today)
+### 2.1 Docs, Asset & Packaging Linters
 
 - **CI-verified tools:** `python` (`3.13+` with `PyYAML`), `yamllint`, `rhysd/actionlint` (`v1.7.12`), `libxml2-utils` (`xmllint`), `librsvg2-bin` (`rsvg-convert`), Node.js `24` + `@mermaid-js/mermaid-cli@12.2.0` (`mmdc`), and OBS linters (`dpkg-dev`, `rpm`, `rpmlint`, `zstd`).
 - Run what is available locally (Section 5) and verify the full remote CI run via `gh run watch --exit-status`.
 
-### 2.2 Future Rust Workspace Toolchain (Phase 0+)
-
-Once Phase 0 is authorized in [`docs/plan.md`](docs/plan.md):
+### 2.2 Rust Workspace Toolchain (Phase 0+)
 
 - **Rust toolchain:** `rustc >= 1.100` (verified `1.100.1`), `rustup` channel `stable`, `rustfmt`, `clippy`, `cargo-nextest`, and `cargo-deny 0.22.3` (`MIT`/`Apache-2.0`/`BSD-*`/`ISC`/`MPL-2.0`/`CC0-1.0`/`Unicode-3.0`; `AGPL-*`, `GPL-*`, and `WTFPL` crates are strictly banned).
 - **Zero Desktop GUI or Bundled Python Constraints:** Do **not** add `iced`, `gtk`, `ashpd`, `reis`, `wayland`, `vulkan`, `gstreamer` (outside optional `video-gstreamer`), `tantivy`, `sqlx`, or bundled Python virtualenvs/weights. `ikshakad` must stay 100% headless; `ikshaka` keeps conventional CLI commands independent of `ikshaka-openui`/`ikshaka-tui`.
@@ -97,9 +95,13 @@ Ikshaka ships **zero Python virtualenvs and zero model weights** inside its bina
 Run these checks from the repository root before committing (mirroring [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
 ```bash
-# 1. Planning-only boundary guard (while Cargo.toml is absent)
-test ! -f Cargo.toml && test ! -d crates && test ! -d src
-! find . -maxdepth 5 -name '*.rs' -not -path './.git/*' | grep -q .
+# 1. Rust workspace & zero-mock checks (Phase 0+)
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny check
+! grep -rnE '#\[ignore|MOCK_BACKEND|struct (Mock|Fake|Stub)[A-Z]' crates/
+git diff --check
 
 # 2. Markdown relative links across root, design/, docs/, packaging/, and .github/
 python3 - <<'PY'
@@ -162,4 +164,4 @@ Automated coding agents (Codex, Claude Code, Gemini, Cursor, Grok) **must** read
 
 ## 8. License
 
-Ikshaka is dual-licensed under **`MIT OR Apache-2.0`** (as declared in `packaging/obs/ikshaka.spec` and `packaging/obs/PKGBUILD`). Root `LICENSE-MIT` and `LICENSE-APACHE` license text files will be committed during Phase 0 workspace initialization.
+Ikshaka is dual-licensed under **`MIT OR Apache-2.0`** via `LICENSE-MIT` and `LICENSE-APACHE` (as declared in `packaging/obs/ikshaka.spec` and `packaging/obs/PKGBUILD`).

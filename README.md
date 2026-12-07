@@ -5,27 +5,30 @@
 **Lightweight, modular 3-stage security monitoring, fast triage, deep AI investigation, and human-governed response platform built around a 2-binary pure-Rust core (`ikshakad` headless daemon + `ikshaka` CLI and Ratatui/OpenUI TUI) with 100% BYO telemetry, System-1 models, and agent runtimes.**
 
 > [!NOTE]
-> **Planning & Architecture Phase (`M1–M7`) — No Application Runtime Code Yet.**
-> This repository currently holds the verified feasibility analysis, system architecture, STRIDE threat model, 3-tier SOC testing strategy, native CLI/TUI + OpenUI design system, CI/CD workflows, contributor guides, and split Open Build Service (OBS) packaging scaffolding. `Cargo.toml`, `crates/`, and `src/` are intentionally absent until Phase 0 implementation is authorized.
+> **Phase 0 Implementation Active (`feat/phase-0-foundation`).**
+> Planning milestones `M1–M7` are complete (`main @ a46121c`). Phase 0 is now actively building the Rust workspace (`Cargo.toml`, `deny.toml`), `ikshaka-core`, `ikshaka-bus`, `ikshaka-storage`, and `ikshaka-policy` alongside the verified feasibility analysis, system architecture, STRIDE threat model, 3-tier SOC testing strategy, native CLI/TUI + OpenUI design system, CI/CD workflows, contributor guides, and split Open Build Service (OBS) packaging scaffolding.
 
 ---
 
 ## Quick Start & Repository Status
 
-- **Current Phase:** Planning, architecture, contributor onboarding, and CI/OBS scaffolding (`M1–M7`). Zero application runtime code (`Cargo.toml`, `crates/`, `src/`, `*.rs`) exists until Phase 0 begins in [`docs/plan.md`](docs/plan.md).
-- **Clone & Run Local Planning Checks:**
+- **Current Phase:** Phase 0 implementation active (`feat/phase-0-foundation`); planning milestones `M1–M7` are complete (`main @ a46121c`). Track live progress in [`docs/plan.md`](docs/plan.md).
+- **Clone & Run Local Verification:**
 
   ```bash
   git clone https://github.com/aka-0x4C3DD/ikshaka.git
   cd ikshaka
 
-  # Verify planning-only boundary, SVG/PNG banner, and YAML/Markdown hygiene
-  test ! -f Cargo.toml && test ! -d crates && test ! -d src
+  # Verify Rust workspace (Phase 0+), SVG/PNG banner, and YAML/Markdown hygiene
+  cargo fmt --all -- --check
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo test --workspace
+  cargo deny check
   xmllint --noout docs/assets/ikshaka-banner.svg packaging/obs/_service packaging/obs/_constraints
   ```
 
   See [`CONTRIBUTING.md`](CONTRIBUTING.md#5-local-verification-commands) for the full Markdown relative-link, `yamllint`, `actionlint`, Mermaid (`mmdc`), and OBS lint commands mirrored from [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
-- **Future Runtime Prerequisites (Phase 0+):**
+- **Runtime Prerequisites (Phase 0+):**
   - **Pure-Rust 2-binary core:** `rustc >= 1.100` (`1.100.1`), `rustup` `stable`, `cargo-nextest`, `cargo-deny 0.22.3`, and minimal headless libs (`openssl`, `protobuf`, `cmake`, `zstd`) — **zero Iced, GTK, Wayland, X11, Vulkan, or GStreamer required for `ikshakad` or `ikshaka`**.
   - **100% BYO External AI & Sensors (Zero Bundled Python Envs or Weights):** Operators bring their own Stage 1 `POST /v1/systemone` endpoint (`Jev AI`, Hugging Face/custom `Kev`, or external `/v1/systemone`-wrapped `SemIf-OpenJev`), their own Stage 2 `Hermes Agent` (Local, Container, or Remote SSH/mTLS ACP), and their own sensors (`Velociraptor`, `Suricata`, `Zeek`, `OTLP`, or TOML-mapped tools).
 
@@ -221,9 +224,9 @@ Linux distribution packages are scaffolded under [`packaging/obs/`](packaging/ob
 
 ## Contributing
 
-Contributions to planning docs, architecture specs, UI/UX design tokens, CI/OBS scaffolding, and upcoming Phase 0–7 Rust crates are welcome under [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`GEMINI.md`](GEMINI.md):
+Contributions to planning docs, architecture specs, UI/UX design tokens, CI/OBS scaffolding, and Phase 0–7 Rust crates are welcome under [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`GEMINI.md`](GEMINI.md):
 
-- **Human contributors:** Work from a topic branch targeting `main`, use Conventional Commits via heredoc (`git commit -F -`), keep zero runtime code while `Cargo.toml` is absent, follow strict zero-mock TDD + 3 SOC-native CI Tiers, and complete [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md).
+- **Human contributors:** Work from a topic branch targeting `main`, use Conventional Commits via heredoc (`git commit -F -`), follow strict zero-mock TDD + 3 SOC-native CI Tiers, and complete [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md).
 - **AI coding agents:** Start at [`AGENTS.md`](AGENTS.md) (or [`CLAUDE.md`](CLAUDE.md) for Claude Code via `@AGENTS.md`) and [`GEMINI.md`](GEMINI.md).
 - **Bug reports & R3 diagnostics:** Use [`.github/ISSUE_TEMPLATE/bug_report.yml`](.github/ISSUE_TEMPLATE/bug_report.yml) (pre-filled locally with `<= 2,000`-byte URLs; Ikshaka never calls `api.github.com` or stores GitHub tokens). Report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/aka-0x4C3DD/ikshaka/security/advisories/new).
 
@@ -231,6 +234,6 @@ Contributions to planning docs, architecture specs, UI/UX design tokens, CI/OBS 
 
 ## License
 
-Ikshaka is planned for dual licensing under **`MIT OR Apache-2.0`** (matching [`packaging/obs/ikshaka.spec`](packaging/obs/ikshaka.spec) and [`packaging/obs/PKGBUILD`](packaging/obs/PKGBUILD)). Root `LICENSE-MIT` and `LICENSE-APACHE` license text files will be added during Phase 0 workspace initialization.
+Ikshaka is dual-licensed under **`MIT OR Apache-2.0`** via `LICENSE-MIT` and `LICENSE-APACHE` (matching [`packaging/obs/ikshaka.spec`](packaging/obs/ikshaka.spec) and [`packaging/obs/PKGBUILD`](packaging/obs/PKGBUILD)).
 
 External sensors (`Velociraptor` `AGPL-3.0`, `Suricata` `GPL-2.0`, `Zeek` `BSD-3-Clause`) and BYO AI endpoints (`Jev`, `Kev`, `SemIf-OpenJev`, `Hermes Agent`) remain completely outside Ikshaka binaries across wire/IPC boundaries.
