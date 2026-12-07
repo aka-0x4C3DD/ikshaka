@@ -62,6 +62,45 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[cfg(unix)]
+struct ShortUdsDirGuard {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl ShortUdsDirGuard {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from("/tmp").join(format!("ikc-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path).expect("create short UDS temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShortUdsDirGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(entries) = fs::read_dir(&self.path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
+                } else {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 fn crate_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -970,9 +1009,10 @@ async fn uds_collector_receiver_mode_0600_and_peer_cred_uid_enforcement() {
     use tokio::net::UnixStream;
 
     let dir = TempDirGuard::new("ikshaka-uds-collector");
+    let uds_dir = ShortUdsDirGuard::new();
     let uid = current_unix_uid().expect("resolve current unix uid");
-    let parent_dir = dir.path().join("run");
-    let sock_path = parent_dir.join("ingest.sock");
+    let parent_dir = uds_dir.path().join("r");
+    let sock_path = parent_dir.join("s.sock");
 
     let vault = Arc::new(
         FsArtifactVault::open(VaultConfig::new(dir.path().join("vault"), 2 * 1024 * 1024))
@@ -1047,7 +1087,7 @@ async fn uds_collector_receiver_mode_0600_and_peer_cred_uid_enforcement() {
     receiver.stop().await;
 
     // Disallowed UID in allowed_uids fails peer_cred verification
-    let denied_sock = dir.path().join("run_denied").join("denied.sock");
+    let denied_sock = uds_dir.path().join("d").join("s.sock");
     let denied_receiver = UdsCollectorReceiver::new(UdsCollectorConfig {
         socket_path: denied_sock.clone(),
         source_instance: "uds-denied-01".to_owned(),
