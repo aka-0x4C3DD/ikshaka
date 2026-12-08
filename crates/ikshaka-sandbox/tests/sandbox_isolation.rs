@@ -544,15 +544,10 @@ async fn tier1_local_sandbox_hermes_home_ro_and_scratch_rw_and_kill_switch() {
     );
     #[cfg(windows)]
     let (ro_prog, ro_args) = (
-        windows_powershell_path(),
+        PathBuf::from("cmd.exe"),
         vec![
-            "-NoProfile".to_owned(),
-            "-NonInteractive".to_owned(),
-            "-InputFormat".to_owned(),
-            "None".to_owned(),
-            "-Command".to_owned(),
-            "$ErrorActionPreference = 'Stop'; Set-Content -Path (Join-Path $env:HERMES_HOME 'config.yaml') -Value 'tampered'"
-                .to_owned(),
+            "/C".to_owned(),
+            "cd /d %HERMES_HOME%&&echo tampered>config.yaml".to_owned(),
         ],
     );
 
@@ -566,6 +561,11 @@ async fn tier1_local_sandbox_hermes_home_ro_and_scratch_rw_and_kill_switch() {
         ro_out.timed_out,
         ro_out.killed_by_switch,
         ro_out.exit_code,
+        String::from_utf8_lossy(&ro_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&ro_out.stderr).contains("syntax is incorrect"),
+        "cmd.exe RO probe hit syntax error: stderr={}",
         String::from_utf8_lossy(&ro_out.stderr)
     );
     assert_ne!(
@@ -590,14 +590,10 @@ async fn tier1_local_sandbox_hermes_home_ro_and_scratch_rw_and_kill_switch() {
     );
     #[cfg(windows)]
     let (rw_prog, rw_args) = (
-        windows_powershell_path(),
+        PathBuf::from("cmd.exe"),
         vec![
-            "-NoProfile".to_owned(),
-            "-NonInteractive".to_owned(),
-            "-InputFormat".to_owned(),
-            "None".to_owned(),
-            "-Command".to_owned(),
-            "$ErrorActionPreference = 'Stop'; $p = Join-Path $env:HOME 'probe.txt'; Set-Content -Path $p -Value 'scratch_ok'; Get-Content -Path $p".to_owned(),
+            "/C".to_owned(),
+            "echo scratch_ok>probe.txt && type probe.txt".to_owned(),
         ],
     );
     let rw_out = runner
@@ -622,15 +618,8 @@ async fn tier1_local_sandbox_hermes_home_ro_and_scratch_rw_and_kill_switch() {
     );
     #[cfg(windows)]
     let (sleep_prog, sleep_args) = (
-        windows_powershell_path(),
-        vec![
-            "-NoProfile".to_owned(),
-            "-NonInteractive".to_owned(),
-            "-InputFormat".to_owned(),
-            "None".to_owned(),
-            "-Command".to_owned(),
-            "Start-Sleep -Seconds 30".to_owned(),
-        ],
+        PathBuf::from("ping.exe"),
+        vec!["-n".to_owned(), "30".to_owned(), "127.0.0.1".to_owned()],
     );
 
     let start = Instant::now();
@@ -674,14 +663,10 @@ async fn tier1_local_sandbox_hermes_home_ro_and_scratch_rw_and_kill_switch() {
     );
     #[cfg(windows)]
     let (flood_prog, flood_args) = (
-        windows_powershell_path(),
+        PathBuf::from("cmd.exe"),
         vec![
-            "-NoProfile".to_owned(),
-            "-NonInteractive".to_owned(),
-            "-InputFormat".to_owned(),
-            "None".to_owned(),
-            "-Command".to_owned(),
-            "[Console]::Write('A' * 2000)".to_owned(),
+            "/C".to_owned(),
+            "for /L %i in (1,1,200) do @echo 1234567890".to_owned(),
         ],
     );
     let cap_out = capped_runner
