@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStderr, Command};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -50,6 +51,8 @@ const DEFAULT_PROMPT_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 const ACP_PERMISSION_TTL_SECS: u64 = 300;
 const MAX_AUTH_PRELUDE_BYTES: usize = 4096;
+const MAX_STDERR_CAPTURE_BYTES: usize = 8 * 1024;
+const MAX_STDERR_DRAIN_BYTES: usize = 256 * 1024;
 
 /// Runtime configuration for a persistent ACP v1 Stage 2 agent session.
 #[derive(Clone)]
@@ -318,7 +321,14 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    open_acp_session_with_byte_streams(config, reader.compat(), writer.compat_write(), child).await
+    open_acp_session_with_byte_streams_inner(
+        config,
+        reader.compat(),
+        writer.compat_write(),
+        child,
+        None,
+    )
+    .await
 }
 
 /// Opens a persistent ACP v1 session over `futures_util::io::{AsyncRead, AsyncWrite}` streams.
@@ -327,6 +337,20 @@ pub async fn open_acp_session_with_byte_streams<R, W>(
     reader: R,
     writer: W,
     child: Option<Child>,
+) -> Result<AcpPersistentSession, InvestigateError>
+where
+    R: FuturesAsyncRead + Send + 'static,
+    W: FuturesAsyncWrite + Send + 'static,
+{
+    open_acp_session_with_byte_streams_inner(config, reader, writer, child, None).await
+}
+
+async fn open_acp_session_with_byte_streams_inner<R, W>(
+    config: AcpSessionConfig,
+    reader: R,
+    writer: W,
+    child: Option<Child>,
+    stderr_capture: Option<StderrCapture>,
 ) -> Result<AcpPersistentSession, InvestigateError>
 where
     R: FuturesAsyncRead + Send + 'static,
@@ -360,10 +384,12 @@ where
 
     let driver_config = config.clone();
     let driver_child = Arc::clone(&child_handle);
+    let driver_stderr = stderr_capture.clone();
     let ready_tx_cell = Arc::new(StdMutex::new(Some(ready_tx)));
     let driver_handle = tokio::spawn(async move {
         let ready_in_closure = Arc::clone(&ready_tx_cell);
         let child_in_closure = Arc::clone(&driver_child);
+        let stderr_in_closure = driver_stderr.clone();
         let transport = ByteStreams::new(writer, reader);
         let client_name = driver_config.client_name.clone();
 
@@ -456,6 +482,7 @@ where
                                         &mut session,
                                         &mut halt_rx,
                                         &child_in_closure,
+                                        stderr_in_closure.as_ref(),
                                         &prompt,
                                         &artifact_refs,
                                     ).await;
@@ -493,22 +520,27 @@ where
             })
             .await;
 
-        if let Err(err) = run_result
-            && let Ok(mut guard) = ready_tx_cell.lock()
-            && let Some(tx) = guard.take()
-        {
-            let _ = tx.send(Err(InvestigateError::Core(CoreError::Internal(format!(
-                "ACP session setup failed: {err}"
-            )))));
+        if let Err(err) = run_result {
+            let maybe_tx = ready_tx_cell.lock().ok().and_then(|mut g| g.take());
+            if let Some(tx) = maybe_tx {
+                let stderr_note = format_stderr_note(driver_stderr.as_ref()).await;
+                let _ = tx.send(Err(InvestigateError::Core(CoreError::Internal(format!(
+                    "ACP session setup failed: {err}{stderr_note}"
+                )))));
+            }
         }
         kill_child_handle(&driver_child).await;
     });
 
-    let agent_session_id = ready_rx.await.map_err(|_| {
-        InvestigateError::Core(CoreError::Internal(
-            "ACP session driver dropped before initialization completed".to_owned(),
-        ))
-    })??;
+    let agent_session_id = match ready_rx.await {
+        Ok(res) => res?,
+        Err(_) => {
+            let stderr_note = format_stderr_note(stderr_capture.as_ref()).await;
+            return Err(InvestigateError::Core(CoreError::Internal(format!(
+                "ACP session driver dropped before initialization completed{stderr_note}"
+            ))));
+        }
+    };
 
     Ok(AcpPersistentSession {
         session_id: config.session_id,
@@ -536,6 +568,7 @@ async fn execute_prompt_turn(
     session: &mut agent_client_protocol::v1::ActiveSession<'static, Agent>,
     halt_rx: &mut tokio::sync::broadcast::Receiver<ikshaka_core::HaltSignal>,
     child_handle: &Arc<AsyncMutex<Option<Child>>>,
+    stderr_capture: Option<&StderrCapture>,
     prompt: &str,
     artifact_refs: &[ArtifactId],
 ) -> Result<String, CoreError> {
@@ -642,7 +675,15 @@ async fn execute_prompt_turn(
                 )));
             }
             msg = session.read_update() => {
-                let update = msg.map_err(|e| CoreError::Internal(format!("ACP update read failed: {e}")))?;
+                let update = match msg {
+                    Ok(u) => u,
+                    Err(e) => {
+                        let stderr_note = format_stderr_note(stderr_capture).await;
+                        return Err(CoreError::Internal(format!(
+                            "ACP update read failed: {e}{stderr_note}"
+                        )));
+                    }
+                };
                 match update {
                     SessionMessage::Message(dispatch) => {
                         MatchDispatch::new(dispatch.into_raw())
@@ -659,9 +700,15 @@ async fn execute_prompt_turn(
                             .map_err(|e| CoreError::Internal(format!("ACP notification decode failed: {e}")))?;
                     }
                     SessionMessage::PromptResponse(resp_result) => {
-                        let resp = resp_result.map_err(|e| {
-                            CoreError::Transport(format!("ACP prompt returned JSON-RPC error: {e}"))
-                        })?;
+                        let resp = match resp_result {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let stderr_note = format_stderr_note(stderr_capture).await;
+                                return Err(CoreError::Transport(format!(
+                                    "ACP prompt returned JSON-RPC error: {e}{stderr_note}"
+                                )));
+                            }
+                        };
                         match resp.stop_reason {
                             StopReason::EndTurn | StopReason::MaxTokens | StopReason::MaxTurnRequests => {
                                 record_gateway_audit(
@@ -1833,6 +1880,50 @@ impl LocalSandboxAgentTransport {
     pub fn enforces_host_os_sandbox(&self) -> bool {
         AgentTransportMode::LocalSandbox.enforces_host_os_sandbox()
     }
+
+    /// Spawns an OS-sandboxed persistent ACP session returning the concrete handle.
+    pub async fn open_persistent_session(
+        &self,
+        session_id: &str,
+    ) -> Result<AcpPersistentSession, InvestigateError> {
+        if self.kill_switch.is_tripped() {
+            return Err(InvestigateError::Core(CoreError::KillSwitchActive));
+        }
+        let mut child = self
+            .runner
+            .spawn_piped_child(&self.program, &self.args)
+            .map_err(CoreError::from)?;
+        let stderr_capture = spawn_stderr_capture(child.stderr.take());
+        let (stdout, stdin) = take_child_stdio_pipes(&mut child, "local sandbox")?;
+
+        let effective_cwd = self.session_cwd.clone().unwrap_or_else(|| {
+            if cfg!(target_os = "linux") {
+                PathBuf::from("/scratch")
+            } else {
+                self.runner.config().scratch_dir.clone()
+            }
+        });
+        let cfg_session = build_acp_session_config(
+            session_id,
+            AgentTransportMode::LocalSandbox,
+            effective_cwd,
+            Arc::clone(&self.gate),
+            Arc::clone(&self.kill_switch),
+            Arc::clone(&self.vault),
+            self.audit_store.as_ref(),
+            self.attestation.as_ref(),
+            self.prompt_timeout,
+        )?;
+
+        open_acp_session_with_byte_streams_inner(
+            cfg_session,
+            stdout.compat(),
+            stdin.compat_write(),
+            Some(child),
+            stderr_capture,
+        )
+        .await
+    }
 }
 
 impl AgentTransport for LocalSandboxAgentTransport {
@@ -1845,36 +1936,8 @@ impl AgentTransport for LocalSandboxAgentTransport {
         session_id: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn DeepAgentSession>, CoreError>> {
         Box::pin(async move {
-            if self.kill_switch.is_tripped() {
-                return Err(CoreError::KillSwitchActive);
-            }
-            let mut child = self
-                .runner
-                .spawn_piped_child(&self.program, &self.args)
-                .map_err(CoreError::from)?;
-            spawn_stderr_drain(child.stderr.take());
-            let (stdout, stdin) = take_child_stdio_pipes(&mut child, "local sandbox")?;
-
-            let effective_cwd = self.session_cwd.clone().unwrap_or_else(|| {
-                if cfg!(target_os = "linux") {
-                    PathBuf::from("/scratch")
-                } else {
-                    self.runner.config().scratch_dir.clone()
-                }
-            });
-            let cfg_session = build_acp_session_config(
-                session_id,
-                AgentTransportMode::LocalSandbox,
-                effective_cwd,
-                Arc::clone(&self.gate),
-                Arc::clone(&self.kill_switch),
-                Arc::clone(&self.vault),
-                self.audit_store.as_ref(),
-                self.attestation.as_ref(),
-                self.prompt_timeout,
-            )?;
-
-            let session = open_acp_session_with_streams(cfg_session, stdout, stdin, Some(child))
+            let session = self
+                .open_persistent_session(session_id)
                 .await
                 .map_err(CoreError::from)?;
             Ok(Box::new(session) as Box<dyn DeepAgentSession>)
@@ -1958,7 +2021,7 @@ impl AgentTransport for ContainerAgentTransport {
                 .runner
                 .spawn_piped_child(&self.command)
                 .map_err(CoreError::from)?;
-            spawn_stderr_drain(child.stderr.take());
+            let stderr_capture = spawn_stderr_capture(child.stderr.take());
             let (stdout, stdin) = take_child_stdio_pipes(&mut child, "container")?;
 
             let cfg_session = build_acp_session_config(
@@ -1973,9 +2036,15 @@ impl AgentTransport for ContainerAgentTransport {
                 self.prompt_timeout,
             )?;
 
-            let session = open_acp_session_with_streams(cfg_session, stdout, stdin, Some(child))
-                .await
-                .map_err(CoreError::from)?;
+            let session = open_acp_session_with_byte_streams_inner(
+                cfg_session,
+                stdout.compat(),
+                stdin.compat_write(),
+                Some(child),
+                stderr_capture,
+            )
+            .await
+            .map_err(CoreError::from)?;
             Ok(Box::new(session) as Box<dyn DeepAgentSession>)
         })
     }
@@ -2022,21 +2091,68 @@ fn take_child_stdio_pipes(
     Ok((stdout, stdin))
 }
 
-fn spawn_stderr_drain(maybe_stderr: Option<ChildStderr>) {
-    let Some(mut stderr) = maybe_stderr else {
-        return;
+#[derive(Clone)]
+struct StderrCapture {
+    bytes: Arc<StdMutex<Vec<u8>>>,
+    finished: Arc<AtomicBool>,
+    done: Arc<Notify>,
+}
+
+impl StderrCapture {
+    async fn await_snippet(&self) -> Option<String> {
+        if !self.finished.load(Ordering::SeqCst) {
+            let _ = tokio::time::timeout(Duration::from_millis(100), self.done.notified()).await;
+        }
+        let guard = self.bytes.lock().ok()?;
+        if guard.is_empty() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&guard).trim().to_owned();
+        if text.is_empty() { None } else { Some(text) }
+    }
+}
+
+async fn format_stderr_note(capture: Option<&StderrCapture>) -> String {
+    match capture {
+        Some(cap) => cap
+            .await_snippet()
+            .await
+            .map(|s| format!("; stderr: {s}"))
+            .unwrap_or_default(),
+        None => String::new(),
+    }
+}
+
+fn spawn_stderr_capture(maybe_stderr: Option<ChildStderr>) -> Option<StderrCapture> {
+    let mut stderr = maybe_stderr?;
+    let capture = StderrCapture {
+        bytes: Arc::new(StdMutex::new(Vec::new())),
+        finished: Arc::new(AtomicBool::new(false)),
+        done: Arc::new(Notify::new()),
     };
+    let worker_capture = capture.clone();
     tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         let mut total = 0usize;
-        const MAX_DRAIN_BYTES: usize = 256 * 1024;
-        while total < MAX_DRAIN_BYTES {
+        while total < MAX_STDERR_DRAIN_BYTES {
             match stderr.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => total = total.saturating_add(n),
+                Ok(n) => {
+                    total = total.saturating_add(n);
+                    if let Ok(mut guard) = worker_capture.bytes.lock()
+                        && guard.len() < MAX_STDERR_CAPTURE_BYTES
+                    {
+                        let avail = MAX_STDERR_CAPTURE_BYTES - guard.len();
+                        let take = n.min(avail);
+                        guard.extend_from_slice(&buf[..take]);
+                    }
+                }
             }
         }
+        worker_capture.finished.store(true, Ordering::SeqCst);
+        worker_capture.done.notify_waiters();
     });
+    Some(capture)
 }
 
 impl AgentTransport for RemoteAcpAgentTransport {
@@ -2733,5 +2849,73 @@ mod tests {
             ..valid
         };
         assert!(injected.build_ssh_args().is_err());
+    }
+
+    #[tokio::test]
+    async fn acp_setup_surfaces_child_stderr_when_subprocess_exits_early() {
+        let tmp = TempDirGuard::new("stderr-diag");
+        let vault: Arc<dyn ArtifactVault> = Arc::new(
+            FsArtifactVault::open(VaultConfig::new(tmp.path().join("vault"), 8 * 1024 * 1024))
+                .expect("vault"),
+        );
+        let kill_switch = Arc::new(AtomicKillSwitch::new());
+        let gate = Arc::new(PolicyApprovalGate::new(
+            SecurityProfile::Strict,
+            ProtectedAssets::default(),
+            Arc::clone(&kill_switch),
+        ));
+
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("/bin/sh");
+            c.args([
+                "-c",
+                "echo 'bwrap: loopback diagnostic failure' >&2; exit 1",
+            ]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd.exe");
+            c.args([
+                "/C",
+                "echo bwrap: loopback diagnostic failure 1>&2 & exit /B 1",
+            ]);
+            c
+        };
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().expect("spawn failing child");
+        let stderr_capture = spawn_stderr_capture(child.stderr.take());
+        let (stdout, stdin) = take_child_stdio_pipes(&mut child, "diag-test").expect("pipes");
+        let cfg = AcpSessionConfig::new(
+            "sess-stderr-diag",
+            AgentTransportMode::LocalSandbox,
+            tmp.path().to_path_buf(),
+            gate,
+            kill_switch,
+            vault,
+        )
+        .expect("cfg");
+
+        let err = match open_acp_session_with_byte_streams_inner(
+            cfg,
+            stdout.compat(),
+            stdin.compat_write(),
+            Some(child),
+            stderr_capture,
+        )
+        .await
+        {
+            Ok(_) => panic!("early exiting child must fail ACP setup"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("bwrap: loopback diagnostic failure"),
+            "expected stderr snippet in setup error, got: {msg}"
+        );
     }
 }
