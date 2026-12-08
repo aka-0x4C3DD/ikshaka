@@ -152,6 +152,11 @@ impl SlidingEntityGraph {
             let proc_host = (ent.kind == EntityKind::Process)
                 .then(|| event.host_id.clone())
                 .flatten();
+            let prev_tier = state
+                .node_index
+                .get(&key)
+                .and_then(|&i| state.graph.node_weight(i))
+                .map_or(0, NodeRecord::eviction_tier);
             let idx = upsert_node(
                 &mut state,
                 ent,
@@ -161,6 +166,35 @@ impl SlidingEntityGraph {
                 &event.mitre_tactics,
                 incoming_has_rule,
             );
+            let new_tier = state
+                .graph
+                .node_weight(idx)
+                .map_or(0, NodeRecord::eviction_tier);
+            if new_tier > prev_tier {
+                let mut incident_edges = Vec::new();
+                let mut structural_neighbors = Vec::new();
+                for edge in state
+                    .graph
+                    .edges_directed(idx, Direction::Outgoing)
+                    .chain(state.graph.edges_directed(idx, Direction::Incoming))
+                {
+                    incident_edges.push(edge.id());
+                    if is_identity_structural_relation(&edge.weight().relation) {
+                        let other = if edge.source() == idx {
+                            edge.target()
+                        } else {
+                            edge.source()
+                        };
+                        structural_neighbors.push(other);
+                    }
+                }
+                for eidx in incident_edges {
+                    push_edge_heap(&mut state, eidx);
+                }
+                for nb in structural_neighbors {
+                    push_node_heap(&mut state, nb);
+                }
+            }
             touched_nodes.insert(idx);
             local_map.insert(key, idx);
         }
@@ -798,31 +832,63 @@ fn upsert_edge(
     eidx
 }
 
+fn is_identity_structural_relation(relation: &str) -> bool {
+    matches!(
+        relation,
+        "runs_on"
+            | "spawns"
+            | "parent_of"
+            | "executes_hash"
+            | "runs_as"
+            | "triggered_rule"
+            | "matched_rule"
+            | "authenticated_on"
+    )
+}
+
+fn is_structural_edge_relation(relation: &str) -> bool {
+    is_identity_structural_relation(relation)
+        || matches!(
+            relation,
+            "resolves_or_connects" | "resolves_to" | "connects_to"
+        )
+}
+
 fn node_eviction_key(state: &GraphState, idx: NodeIndex) -> Option<NodeEvictionKey> {
     let rec = state.graph.node_weight(idx)?;
-    let degree = state.graph.edges_directed(idx, Direction::Outgoing).count()
-        + state.graph.edges_directed(idx, Direction::Incoming).count();
-    Some((rec.eviction_tier(), degree, rec.last_seen))
+    let mut tier = rec.eviction_tier();
+    let mut degree = 0usize;
+    for edge in state
+        .graph
+        .edges_directed(idx, Direction::Outgoing)
+        .chain(state.graph.edges_directed(idx, Direction::Incoming))
+    {
+        degree += 1;
+        if tier < 3 && is_identity_structural_relation(&edge.weight().relation) {
+            let other = if edge.source() == idx {
+                edge.target()
+            } else {
+                edge.source()
+            };
+            if state
+                .graph
+                .node_weight(other)
+                .is_some_and(|n| n.eviction_tier() >= 3)
+            {
+                tier = 3;
+            }
+        }
+    }
+    Some((tier, degree, rec.last_seen))
 }
 
 fn edge_eviction_key(state: &GraphState, eidx: EdgeIndex) -> Option<EdgeEvictionKey> {
     let rec = state.graph.edge_weight(eidx)?;
     let (src, dst) = state.graph.edge_endpoints(eidx)?;
-    let endpoint_protected = state
-        .graph
-        .node_weight(src)
-        .zip(state.graph.node_weight(dst))
-        .is_some_and(|(s, d)| {
-            s.entity.kind == EntityKind::Rule
-                || d.entity.kind == EntityKind::Rule
-                || (s.lateral_involved && d.lateral_involved)
-        });
-    let tier = if rec.max_severity >= Severity::Critical {
+    let base_tier = if rec.max_severity >= Severity::Critical {
         5
     } else if rec.max_severity >= Severity::High {
         4
-    } else if endpoint_protected {
-        3
     } else if rec.max_severity == Severity::Medium {
         2
     } else if rec.max_severity == Severity::Low {
@@ -830,6 +896,24 @@ fn edge_eviction_key(state: &GraphState, eidx: EdgeIndex) -> Option<EdgeEviction
     } else {
         0
     };
+    let endpoint_protected_tier = state
+        .graph
+        .node_weight(src)
+        .zip(state.graph.node_weight(dst))
+        .map_or(0, |(s, d)| {
+            let max_ep_tier = s.eviction_tier().max(d.eviction_tier());
+            let is_rule_or_lateral_pair = s.entity.kind == EntityKind::Rule
+                || d.entity.kind == EntityKind::Rule
+                || (s.lateral_involved && d.lateral_involved);
+            if is_rule_or_lateral_pair
+                || (max_ep_tier >= 3 && is_structural_edge_relation(&rec.relation))
+            {
+                max_ep_tier.max(3)
+            } else {
+                0
+            }
+        });
+    let tier = base_tier.max(endpoint_protected_tier);
     Some((tier, rec.event_count, rec.last_seen))
 }
 
@@ -1083,7 +1167,7 @@ fn ensure_node_capacity(
         return;
     }
     let to_evict = (state.graph.node_count() + needed_new).saturating_sub(max_nodes);
-    let max_evictable_tier = if incoming_tier <= 2 { 2 } else { incoming_tier };
+    let max_evictable_tier = incoming_tier;
     let mut deferred = Vec::new();
     let mut evicted = 0usize;
 
@@ -1125,7 +1209,7 @@ fn ensure_edge_capacity(
         return;
     }
     let to_evict = (state.graph.edge_count() + needed_new).saturating_sub(max_edges);
-    let max_evictable_tier = if incoming_tier <= 2 { 2 } else { incoming_tier };
+    let max_evictable_tier = incoming_tier;
     let mut evicted = 0usize;
 
     while evicted < to_evict {
