@@ -410,13 +410,13 @@ impl IsolatedExtensionManager {
 
         let mut pinned_hashes = BTreeMap::new();
         for (rel_path, content) in &extracted_files {
-            let rel = Path::new(rel_path);
+            let rel = slash_rel_to_pathbuf(rel_path);
             if let Some(parent_rel) = rel.parent()
                 && !parent_rel.as_os_str().is_empty()
             {
                 ensure_private_dir_under(&files_root, parent_rel)?;
             }
-            let dest = files_root.join(rel);
+            let dest = files_root.join(&rel);
             atomic_write_nofollow(&dest, content, PINNED_FILE_MODE)?;
             pinned_hashes.insert(rel_path.clone(), sha256_hex(content));
         }
@@ -620,7 +620,7 @@ impl IsolatedExtensionManager {
                     expected: expected_sha.clone(),
                     actual: format!("unsafe_rel_path:{rel_path}"),
                 })?;
-            let rel = Path::new(&safe_rel);
+            let rel = slash_rel_to_pathbuf(&safe_rel);
             let Some(parent) = rel.parent() else {
                 return Err(ExtensionError::IntegrityMismatch {
                     expected: expected_sha.clone(),
@@ -635,7 +635,7 @@ impl IsolatedExtensionManager {
                     actual: format!("missing_parent_dir:{rel_path}"),
                 });
             }
-            let file_path = files_dir.join(rel);
+            let file_path = files_dir.join(&rel);
             let actual_bytes = read_nofollow_bytes_or_integrity(&file_path, expected_sha)?;
             let actual_sha = sha256_hex(&actual_bytes);
             if !actual_sha.eq_ignore_ascii_case(expected_sha) {
@@ -983,6 +983,16 @@ impl ExtensionManager for IsolatedExtensionManager {
     ) -> BoxFuture<'a, Result<ExtensionManifest, CoreError>> {
         Box::pin(async move { self.rollback_sync(extension_id).map_err(CoreError::from) })
     }
+}
+
+fn slash_rel_to_pathbuf(slash_rel: &str) -> PathBuf {
+    let mut pb = PathBuf::new();
+    for seg in slash_rel.split('/') {
+        if !seg.is_empty() {
+            pb.push(seg);
+        }
+    }
+    pb
 }
 
 fn canonical_install_args(manifest: &ExtensionManifest) -> serde_json::Value {
