@@ -6,6 +6,8 @@ members = [
   "crates/ikshaka-storage",
   "crates/ikshaka-policy",
   "crates/ikshaka-ingest",
+  "crates/ikshaka-graph",
+  "crates/ikshaka-triage",
 ]
 
 [workspace.package]
@@ -21,6 +23,8 @@ ikshaka-bus = { path = "crates/ikshaka-bus" }
 ikshaka-storage = { path = "crates/ikshaka-storage" }
 ikshaka-policy = { path = "crates/ikshaka-policy" }
 ikshaka-ingest = { path = "crates/ikshaka-ingest" }
+ikshaka-graph = { path = "crates/ikshaka-graph" }
+ikshaka-triage = { path = "crates/ikshaka-triage" }
 
 tokio = { version = "1.54.1", features = ["sync", "rt", "macros", "time", "fs", "io-util"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -67,6 +71,12 @@ futures-util = "0.3.34"
 duckdb = { version = "1.20001.0", features = ["bundled"] }
 arrow = "60.2.0"
 lancedb = "0.42.1"
+
+# Stage 1 graph & pure-Rust BYO /v1/systemone triage pins (Phase 2)
+petgraph = "0.8.3"
+systemone-core = "0.2.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "charset", "http2"] }
+webpki-roots = "1.0.12"
 
 [workspace.lints.cargo]
 unused_workspace_dependencies = "allow"

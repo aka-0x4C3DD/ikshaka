@@ -414,8 +414,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy --workspace --all-targets --features ikshaka-bus/tier-privileged,ikshaka-storage/tier-privileged,ikshaka-policy/tier-privileged,ikshaka-ingest/tier-privileged -- -D warnings
-          cargo clippy --workspace --all-targets --features ikshaka-bus/tier-live-byo,ikshaka-storage/tier-live-byo,ikshaka-policy/tier-live-byo,ikshaka-ingest/tier-live-byo -- -D warnings
+          cargo clippy --workspace --all-targets --features ikshaka-bus/tier-privileged,ikshaka-storage/tier-privileged,ikshaka-policy/tier-privileged,ikshaka-ingest/tier-privileged,ikshaka-graph/tier-privileged,ikshaka-triage/tier-privileged -- -D warnings
+          cargo clippy --workspace --all-targets --features ikshaka-bus/tier-live-byo,ikshaka-storage/tier-live-byo,ikshaka-policy/tier-live-byo,ikshaka-ingest/tier-live-byo,ikshaka-graph/tier-live-byo,ikshaka-triage/tier-live-byo -- -D warnings
           cargo clippy -p ikshaka-storage --all-targets --features vector-lancedb -- -D warnings
           cargo clippy -p ikshaka-storage --all-targets --features analytics-duckdb -- -D warnings
 
@@ -575,7 +575,7 @@ jobs:
           echo "/opt/zeek/bin" >> "$GITHUB_PATH"
 
       - name: Build Tier 2 privileged test binaries (unprivileged)
-        run: cargo nextest run --no-run --workspace --features ikshaka-bus/tier-privileged,ikshaka-storage/tier-privileged,ikshaka-policy/tier-privileged,ikshaka-ingest/tier-privileged
+        run: cargo nextest run --no-run --workspace --features ikshaka-bus/tier-privileged,ikshaka-storage/tier-privileged,ikshaka-policy/tier-privileged,ikshaka-ingest/tier-privileged,ikshaka-graph/tier-privileged,ikshaka-triage/tier-privileged
 
       - name: Run Tier 2 privileged tests
         run: |
@@ -590,7 +590,7 @@ jobs:
           export XDG_DATA_HOME="$TMP_XDG"
           dbus-run-session -- bash -euo pipefail <<'DBUS_EOF'
           eval "$(printf '\n' | gnome-keyring-daemon --unlock --components=secrets)"
-          cargo nextest run --workspace --features ikshaka-bus/tier-privileged,ikshaka-storage/tier-privileged,ikshaka-policy/tier-privileged,ikshaka-ingest/tier-privileged --retries 0
+          cargo nextest run --workspace --features ikshaka-bus/tier-privileged,ikshaka-storage/tier-privileged,ikshaka-policy/tier-privileged,ikshaka-ingest/tier-privileged,ikshaka-graph/tier-privileged,ikshaka-triage/tier-privileged --retries 0
           DBUS_EOF
           TIER2_EOF
 
@@ -665,7 +665,7 @@ jobs:
           tool: cargo-nextest
 
       - name: Run Tier 3 Live BYO Lab suite (reports BLOCKED / NOT EXECUTED if infra absent)
-        run: cargo nextest run --workspace --features ikshaka-bus/tier-live-byo,ikshaka-storage/tier-live-byo,ikshaka-policy/tier-live-byo,ikshaka-ingest/tier-live-byo --retries 0
+        run: cargo nextest run --workspace --features ikshaka-bus/tier-live-byo,ikshaka-storage/tier-live-byo,ikshaka-policy/tier-live-byo,ikshaka-ingest/tier-live-byo,ikshaka-graph/tier-live-byo,ikshaka-triage/tier-live-byo --retries 0
 
   ci-gate:
     name: Mandatory CI Gate
