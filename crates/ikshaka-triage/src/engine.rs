@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{TimeDelta, Utc};
-use ikshaka_bus::{DurableOutbox, OutboxKind, OutboxPayload, PriorityEventBus};
+use ikshaka_bus::{DurableOutbox, OutboxKind, OutboxPayload, OutboxStatus, PriorityEventBus};
 use ikshaka_core::{
     ApprovalGate, ApprovalRequest, BlastRadiusTier, BoxFuture, BusMessage, BusPayload, BusPriority,
     CoreError, EntityGraphSnapshot, EntityKind, EntityRef, EventBus, EventEnvelope, KillSwitch,
@@ -24,6 +24,8 @@ use crate::client::{System1Client, System1Evaluation};
 use crate::condenser::{CondensedWindow, WindowCondenser};
 use crate::error::TriageError;
 use crate::prefilter::{PreFilter, PreFilterConfig};
+
+const MAX_BATCH_ROOTS: usize = 64;
 
 /// Circuit-breaker configuration protecting Stage 1 against prolonged BYO `/v1/systemone` outages.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +102,16 @@ impl CircuitBreaker {
             let mut guard = self.opened_at.lock().await;
             *guard = Some(Instant::now());
         }
+    }
+
+    async fn trip_degraded_immediately(&self) {
+        let threshold = self.config.failure_threshold.max(1);
+        let _ = self
+            .consecutive_failures
+            .fetch_max(threshold, Ordering::SeqCst);
+        self.degraded.store(true, Ordering::SeqCst);
+        let mut guard = self.opened_at.lock().await;
+        *guard = Some(Instant::now());
     }
 }
 
@@ -247,7 +259,7 @@ impl Stage1TriageEngine {
         }
 
         let max_nodes = snapshot.nodes.len().max(32);
-        let report = self.analyze_batch_neighborhood(snapshot, events, max_nodes)?;
+        let report = self.analyze_batch_neighborhood(snapshot, &forwarded, events, max_nodes)?;
         let has_high_or_crit_event = events.iter().any(|e| e.severity >= Severity::High);
         let effective_floor = report.non_benign_floor || has_high_or_crit_event;
 
@@ -322,8 +334,8 @@ impl Stage1TriageEngine {
     }
 
     /// Drains spilled `Medium` backlog items from `redb` `DurableOutbox` idempotently
-    /// (`claim_next` -> classify -> `ack`) when `/v1/systemone` recovers (`200 OK`),
-    /// preserving any already-triaged `Stage2Escalation` / `ContainmentCommand` entries.
+    /// (`claim` -> evaluate -> `record_success` -> govern/persist -> `ack`) when `/v1/systemone` recovers (`200 OK`),
+    /// preserving any already-triaged `Stage2Escalation` / `ContainmentCommand` entries cleanly in `Pending`.
     pub async fn drain_backlog_on_recovery(&self) -> Result<BacklogDrainReport, TriageError> {
         let _guard = self.drain_lock.lock().await;
         let mut report = BacklogDrainReport::default();
@@ -336,35 +348,66 @@ impl Stage1TriageEngine {
             return Ok(report);
         };
 
-        // Requeue any stale `InFlight` backlog entries from a prior crash before claiming.
+        // Requeue any stale `InFlight` backlog entries from a prior crash before inspecting `Pending`.
         let _ = outbox.requeue_in_flight()?;
 
-        let mut seen_non_backlog = HashSet::new();
-        while let Some(entry) = outbox.claim_next()? {
-            let medium_event = match &entry.payload {
-                OutboxPayload::BusMessage(msg) => match &msg.payload {
-                    BusPayload::Event(ev) if ev.severity == Severity::Medium => {
-                        Some((**ev).clone())
-                    }
-                    _ => None,
-                },
-                OutboxPayload::Escalation(_) | OutboxPayload::Containment(_) => None,
-            };
+        // Snapshot only spilled Medium backlog entries so non-backlog entries (Stage2Escalation,
+        // ContainmentCommand) stay `Pending` across HTTP awaits and abort cleanly on KillSwitch.
+        let backlog_items: Vec<(Uuid, EventEnvelope)> = outbox
+            .all_entries()?
+            .into_iter()
+            .filter_map(|entry| {
+                if entry.status != OutboxStatus::Pending {
+                    return None;
+                }
+                match entry.payload {
+                    OutboxPayload::BusMessage(msg) => match msg.payload {
+                        BusPayload::Event(ev) if ev.severity == Severity::Medium => {
+                            Some((entry.id, *ev))
+                        }
+                        _ => None,
+                    },
+                    OutboxPayload::Escalation(_) | OutboxPayload::Containment(_) => None,
+                }
+            })
+            .collect();
 
-            let Some(ev) = medium_event else {
-                // Non-backlog item (e.g., already-triaged Stage2Escalation): keep `InFlight` until
-                // the drain loop finishes, then restore cleanly via `requeue_in_flight()`.
-                if !seen_non_backlog.insert(entry.id) {
+        let mut aborted_by_kill_switch = false;
+        for (entry_id, ev) in backlog_items {
+            match outbox.claim(entry_id) {
+                Ok(_) => {}
+                Err(CoreError::Conflict { .. }) => continue,
+                Err(CoreError::KillSwitchActive) => {
+                    aborted_by_kill_switch = true;
                     break;
                 }
-                continue;
-            };
+                Err(err) => {
+                    let _ = outbox.requeue_in_flight();
+                    return Err(err.into());
+                }
+            }
 
-            match self.classify_recovered_event(&ev).await {
-                Ok((verdict, window)) => {
+            match self.evaluate_recovered_event(&ev).await {
+                Ok((eval, graph_report, window, effective_floor)) => {
                     self.breaker.record_success().await;
-                    self.persist_verdict(&verdict, &window).await?;
-                    outbox.ack(entry.id)?;
+                    let single = std::slice::from_ref(&ev);
+                    let verdict = self
+                        .build_governed_verdict(
+                            &eval,
+                            &graph_report,
+                            &window,
+                            single,
+                            effective_floor,
+                        )
+                        .await;
+                    if let Err(err) = self.persist_verdict(&verdict, &window).await {
+                        let _ = outbox.requeue_in_flight();
+                        return Err(err);
+                    }
+                    if let Err(err) = outbox.ack(entry_id) {
+                        let _ = outbox.requeue_in_flight();
+                        return Err(err.into());
+                    }
 
                     report.drained_count += 1;
                     report.verdict_ids.push(verdict.verdict_id);
@@ -383,26 +426,20 @@ impl Stage1TriageEngine {
                         ..
                     },
                 ) => {
-                    self.breaker.record_failure().await;
+                    self.breaker.trip_degraded_immediately().await;
                     let requeued = outbox.requeue_in_flight()?;
-                    report.requeued_count = requeued
-                        .iter()
-                        .filter(|e| !seen_non_backlog.contains(&e.id))
-                        .count();
+                    report.requeued_count = requeued.len();
                     report.still_degraded = true;
                     return Ok(report);
                 }
                 Err(err) => {
-                    let _ = outbox.requeue_in_flight()?;
+                    let _ = outbox.requeue_in_flight();
                     return Err(err);
                 }
             }
         }
 
-        // Restore any skipped non-backlog entries (`Stage2Escalation`, `ContainmentCommand`) back to `Pending`.
-        let _ = outbox.requeue_in_flight()?;
-
-        if report.drained_count == 0 && self.breaker.is_degraded() {
+        if !aborted_by_kill_switch && report.drained_count == 0 && self.breaker.is_degraded() {
             self.probe_models_health().await;
         }
         report.still_degraded = self.breaker.is_degraded();
@@ -412,6 +449,7 @@ impl Stage1TriageEngine {
     fn analyze_batch_neighborhood(
         &self,
         snapshot: &EntityGraphSnapshot,
+        forwarded: &[EventEnvelope],
         events: &[EventEnvelope],
         max_nodes: usize,
     ) -> Result<GraphAnomalyReport, TriageError> {
@@ -421,7 +459,7 @@ impl Stage1TriageEngine {
                 .analyze_neighborhood(snapshot.root_entity.as_ref(), max_nodes)?);
         }
 
-        let roots = collect_batch_roots(events);
+        let roots = collect_batch_roots(forwarded, events);
         if roots.is_empty() {
             return Ok(self.graph.analyze_neighborhood(None, max_nodes)?);
         }
@@ -431,7 +469,7 @@ impl Stage1TriageEngine {
         let mut merged_reasons = Vec::new();
         let mut seen_reasons = HashSet::new();
 
-        for root in roots.iter().take(16) {
+        for root in roots.iter().take(MAX_BATCH_ROOTS) {
             let sub = self.graph.analyze_neighborhood(Some(root), max_nodes)?;
             any_floor |= sub.non_benign_floor;
             for reason in &sub.floor_reasons {
@@ -465,7 +503,13 @@ impl Stage1TriageEngine {
                     status: 429 | 500..=599,
                     ..
                 },
-            ) => self.breaker.record_failure().await,
+            ) => {
+                if self.breaker.is_degraded() {
+                    self.breaker.trip_degraded_immediately().await;
+                } else {
+                    self.breaker.record_failure().await;
+                }
+            }
             Err(_) => {}
         }
     }
@@ -480,30 +524,21 @@ impl Stage1TriageEngine {
         } else {
             None
         };
-        self.condenser.condense(
+        self.condenser.condense_with_danger_zone(
             report,
             candidate_events,
             self.client.profile(),
+            self.client.danger_zone(),
             self.hybrid_gate.as_deref(),
             pseudo.as_mut(),
         )
     }
 
-    async fn classify_recovered_event(
+    async fn evaluate_recovered_event(
         &self,
         ev: &EventEnvelope,
-    ) -> Result<(TriageVerdict, CondensedWindow), TriageError> {
-        let root_ent = ev
-            .host_id
-            .as_ref()
-            .map(|h| EntityRef {
-                kind: EntityKind::Host,
-                id: h.clone(),
-                label: h.clone(),
-                attributes: Default::default(),
-            })
-            .or_else(|| ev.entities.first().cloned());
-
+    ) -> Result<(System1Evaluation, GraphAnomalyReport, CondensedWindow, bool), TriageError> {
+        let root_ent = event_root_entity(ev);
         let mut graph_report = self.graph.analyze_neighborhood(root_ent.as_ref(), 32)?;
         if graph_report.snapshot.nodes.is_empty() {
             self.graph.ingest_event_sync(ev)?;
@@ -514,10 +549,7 @@ impl Stage1TriageEngine {
         let window = self.condense_for_endpoint(&graph_report, single)?;
         let eval = self.client.evaluate_window(&window).await?;
         let effective_floor = graph_report.non_benign_floor || ev.severity >= Severity::High;
-        let verdict = self
-            .build_governed_verdict(&eval, &graph_report, &window, single, effective_floor)
-            .await;
-        Ok((verdict, window))
+        Ok((eval, graph_report, window, effective_floor))
     }
 
     async fn build_governed_verdict(
@@ -895,37 +927,76 @@ fn effective_tenant_scope(events: &[EventEnvelope]) -> String {
     events[0].tenant_scope.clone()
 }
 
-fn collect_batch_roots(events: &[EventEnvelope]) -> Vec<EntityRef> {
-    let mut seen = HashSet::new();
-    let mut roots = Vec::new();
-    for ev in events {
-        let candidate = ev
-            .host_id
-            .as_ref()
-            .map(|h| h.trim())
-            .filter(|h| !h.is_empty())
-            .map(|h| EntityRef {
-                kind: EntityKind::Host,
-                id: h.to_owned(),
-                label: h.to_owned(),
+#[derive(Debug)]
+struct RootCandidate {
+    entity: EntityRef,
+    is_forwarded: bool,
+    max_severity: Severity,
+    has_rule_or_mitre: bool,
+    first_seen_idx: usize,
+}
+
+fn event_root_entity(ev: &EventEnvelope) -> Option<EntityRef> {
+    ev.host_id
+        .as_ref()
+        .map(|h| h.trim())
+        .filter(|h| !h.is_empty())
+        .map(|h| EntityRef {
+            kind: EntityKind::Host,
+            id: h.to_owned(),
+            label: h.to_owned(),
+            attributes: Default::default(),
+        })
+        .or_else(|| ev.entities.first().cloned())
+        .or_else(|| {
+            ev.network_tuple.as_ref().map(|nt| EntityRef {
+                kind: EntityKind::Ip,
+                id: nt.src_ip.to_string(),
+                label: nt.src_ip.to_string(),
                 attributes: Default::default(),
             })
-            .or_else(|| ev.entities.first().cloned())
-            .or_else(|| {
-                ev.network_tuple.as_ref().map(|nt| EntityRef {
-                    kind: EntityKind::Ip,
-                    id: nt.src_ip.to_string(),
-                    label: nt.src_ip.to_string(),
-                    attributes: Default::default(),
-                })
+        })
+}
+
+fn collect_batch_roots(forwarded: &[EventEnvelope], events: &[EventEnvelope]) -> Vec<EntityRef> {
+    let forwarded_ids: HashSet<Uuid> = forwarded.iter().map(|ev| ev.event_id).collect();
+    let mut by_key: HashMap<(EntityKind, String), usize> = HashMap::new();
+    let mut candidates: Vec<RootCandidate> = Vec::new();
+
+    for (idx, ev) in events.iter().chain(forwarded.iter()).enumerate() {
+        let Some(ent) = event_root_entity(ev) else {
+            continue;
+        };
+        let is_fwd = idx >= events.len() || forwarded_ids.contains(&ev.event_id);
+        let has_signal =
+            !ev.mitre_tactics.is_empty() || ev.entities.iter().any(|e| e.kind == EntityKind::Rule);
+        let key = (ent.kind, ent.id.clone());
+        if let Some(&slot) = by_key.get(&key) {
+            let entry = &mut candidates[slot];
+            entry.is_forwarded |= is_fwd;
+            entry.max_severity = entry.max_severity.max(ev.severity);
+            entry.has_rule_or_mitre |= has_signal;
+        } else {
+            let slot = candidates.len();
+            by_key.insert(key, slot);
+            candidates.push(RootCandidate {
+                entity: ent,
+                is_forwarded: is_fwd,
+                max_severity: ev.severity,
+                has_rule_or_mitre: has_signal,
+                first_seen_idx: idx,
             });
-        if let Some(ent) = candidate
-            && seen.insert((ent.kind, ent.id.clone()))
-        {
-            roots.push(ent);
         }
     }
-    roots
+
+    candidates.sort_by(|a, b| {
+        b.is_forwarded
+            .cmp(&a.is_forwarded)
+            .then_with(|| b.max_severity.cmp(&a.max_severity))
+            .then_with(|| b.has_rule_or_mitre.cmp(&a.has_rule_or_mitre))
+            .then_with(|| a.first_seen_idx.cmp(&b.first_seen_idx))
+    });
+    candidates.into_iter().map(|c| c.entity).collect()
 }
 
 fn collect_involved_targets(
@@ -1062,5 +1133,61 @@ mod tests {
         };
         assert_eq!(effective_tenant_scope(&[mk("canary"), mk("prod")]), "prod");
         assert_eq!(effective_tenant_scope(&[mk("canary"), mk("lab")]), "canary");
+    }
+
+    #[test]
+    fn collect_batch_roots_prioritizes_forwarded_severity_and_signal_over_suppressed_noise() {
+        let now = Utc::now();
+        let mk_host = |host: &str, sev: Severity, with_mitre: bool| {
+            EventEnvelope::new(EventEnvelopeInput {
+                ingest_ts: now,
+                source_ts: now,
+                source_kind: SourceKind::Otel,
+                source_instance: "otel-01".to_owned(),
+                host_id: Some(host.to_owned()),
+                tenant_scope: "prod".to_owned(),
+                severity: sev,
+                confidence: 0.9,
+                entities: Vec::new(),
+                network_tuple: None,
+                process_ctx: None,
+                mitre_tactics: if with_mitre {
+                    vec!["lateral-movement".to_owned()]
+                } else {
+                    Vec::new()
+                },
+                raw_ref: None,
+                trace_id: None,
+                span_id: None,
+                redaction_state: RedactionState::RawLocal,
+            })
+            .unwrap()
+        };
+
+        let mut events: Vec<EventEnvelope> = (0..70)
+            .map(|i| mk_host(&format!("suppressed-{i:02}"), Severity::Info, false))
+            .collect();
+        let fwd_low_mitre = mk_host("fwd-low-mitre", Severity::Low, true);
+        let fwd_low_plain = mk_host("fwd-low-plain", Severity::Low, false);
+        let fwd_med = mk_host("fwd-med", Severity::Medium, false);
+        let fwd_crit = mk_host("fwd-crit", Severity::Critical, false);
+        events.push(fwd_low_plain.clone());
+        events.push(fwd_low_mitre.clone());
+        events.push(fwd_med.clone());
+        events.push(fwd_crit.clone());
+
+        let forwarded = vec![fwd_low_plain, fwd_low_mitre, fwd_med, fwd_crit];
+        let ranked = collect_batch_roots(&forwarded, &events);
+        assert_eq!(ranked.len(), 74);
+        assert_eq!(ranked[0].id, "fwd-crit");
+        assert_eq!(ranked[1].id, "fwd-med");
+        assert_eq!(ranked[2].id, "fwd-low-mitre");
+        assert_eq!(ranked[3].id, "fwd-low-plain");
+        assert!(
+            ranked
+                .iter()
+                .take(MAX_BATCH_ROOTS)
+                .any(|r| r.id == "fwd-med")
+        );
     }
 }
