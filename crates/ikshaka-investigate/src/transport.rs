@@ -25,12 +25,13 @@ use ikshaka_core::{
     SecurityProfile, canonical_json_sha256, sha256_hex,
 };
 use ikshaka_policy::{AtomicKillSwitch, PolicyApprovalGate, RuntimePolicyAttestation};
+use ikshaka_sandbox::{HardenedContainerRunner, LocalSandboxRunner};
 use ikshaka_storage::{AuditPayload, SqliteStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, Command};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
@@ -1698,23 +1699,17 @@ impl RemoteAcpAgentTransport {
         let unsplit_tls = reader.into_inner().unsplit(write_half);
         let (tls_read, tls_write) = tokio::io::split(unsplit_tls);
 
-        let mut cfg_session = AcpSessionConfig::new(
+        let cfg_session = build_acp_session_config(
             session_id,
             AgentTransportMode::RemoteSshMtls,
             self.cwd.clone(),
             Arc::clone(&self.gate),
             Arc::clone(&self.kill_switch),
             Arc::clone(&self.vault),
-        )
-        .map_err(CoreError::from)?
-        .with_host_os_sandboxed(false)
-        .with_prompt_timeout(self.prompt_timeout);
-        if let Some(store) = &self.audit_store {
-            cfg_session = cfg_session.with_audit_store(Arc::clone(store));
-        }
-        if let Some(att) = &self.attestation {
-            cfg_session = cfg_session.with_attestation(att.clone());
-        }
+            self.audit_store.as_ref(),
+            self.attestation.as_ref(),
+            self.prompt_timeout,
+        )?;
 
         let session = open_acp_session_with_streams(cfg_session, tls_read, tls_write, None)
             .await
@@ -1743,38 +1738,305 @@ impl RemoteAcpAgentTransport {
                 cfg.ssh_binary.display()
             ))
         })?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| CoreError::Internal("SSH child stdout pipe missing".to_owned()))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| CoreError::Internal("SSH child stdin pipe missing".to_owned()))?;
+        let (stdout, stdin) = take_child_stdio_pipes(&mut child, "SSH")?;
 
-        let mut cfg_session = AcpSessionConfig::new(
+        let cfg_session = build_acp_session_config(
             session_id,
             AgentTransportMode::RemoteSshMtls,
             self.cwd.clone(),
             Arc::clone(&self.gate),
             Arc::clone(&self.kill_switch),
             Arc::clone(&self.vault),
-        )
-        .map_err(CoreError::from)?
-        .with_host_os_sandboxed(false)
-        .with_prompt_timeout(self.prompt_timeout);
-        if let Some(store) = &self.audit_store {
-            cfg_session = cfg_session.with_audit_store(Arc::clone(store));
-        }
-        if let Some(att) = &self.attestation {
-            cfg_session = cfg_session.with_attestation(att.clone());
-        }
+            self.audit_store.as_ref(),
+            self.attestation.as_ref(),
+            self.prompt_timeout,
+        )?;
 
         let session = open_acp_session_with_streams(cfg_session, stdout, stdin, Some(child))
             .await
             .map_err(CoreError::from)?;
         Ok(Box::new(session))
     }
+}
+
+/// Transport 1: Local OS-sandboxed BYO agent runner (`bubblewrap`, Seatbelt, or
+/// isolated Windows process) speaking persistent ACP v1 over stdio.
+#[derive(Clone)]
+pub struct LocalSandboxAgentTransport {
+    pub runner: Arc<LocalSandboxRunner>,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub session_cwd: Option<PathBuf>,
+    pub gate: Arc<PolicyApprovalGate>,
+    pub kill_switch: Arc<AtomicKillSwitch>,
+    pub vault: Arc<dyn ArtifactVault>,
+    pub audit_store: Option<Arc<SqliteStore>>,
+    pub attestation: Option<RuntimePolicyAttestation>,
+    pub prompt_timeout: Duration,
+}
+
+impl LocalSandboxAgentTransport {
+    /// Creates a new OS-sandboxed local ACP agent transport.
+    pub fn new(
+        runner: Arc<LocalSandboxRunner>,
+        program: PathBuf,
+        args: Vec<String>,
+        gate: Arc<PolicyApprovalGate>,
+        kill_switch: Arc<AtomicKillSwitch>,
+        vault: Arc<dyn ArtifactVault>,
+    ) -> Result<Self, InvestigateError> {
+        if program.as_os_str().is_empty() {
+            return Err(InvestigateError::Validation {
+                field: "program".to_owned(),
+                reason: "sandboxed ACP agent program path must not be empty".to_owned(),
+            });
+        }
+        Ok(Self {
+            runner,
+            program,
+            args,
+            session_cwd: None,
+            gate,
+            kill_switch,
+            vault,
+            audit_store: None,
+            attestation: None,
+            prompt_timeout: Duration::from_secs(DEFAULT_PROMPT_TIMEOUT_SECS),
+        })
+    }
+
+    /// Attaches an audit ledger for persistent `Stage2GatewayCall` entries.
+    pub fn with_audit_store(mut self, store: Arc<SqliteStore>) -> Self {
+        self.audit_store = Some(store);
+        self
+    }
+
+    /// Overrides the working directory advertised in ACP `NewSessionRequest`.
+    pub fn with_session_cwd(mut self, cwd: PathBuf) -> Self {
+        self.session_cwd = Some(cwd);
+        self
+    }
+
+    /// Attaches Rust-verified Stage 1 calibration/health signals.
+    pub fn with_attestation(mut self, attestation: RuntimePolicyAttestation) -> Self {
+        self.attestation = Some(attestation);
+        self
+    }
+
+    /// Sets the per-prompt ACP execution deadline.
+    pub fn with_prompt_timeout(mut self, timeout: Duration) -> Self {
+        self.prompt_timeout = timeout;
+        self
+    }
+
+    /// Returns `true` unconditionally: `LocalSandbox` enforces host OS isolation.
+    pub fn enforces_host_os_sandbox(&self) -> bool {
+        AgentTransportMode::LocalSandbox.enforces_host_os_sandbox()
+    }
+}
+
+impl AgentTransport for LocalSandboxAgentTransport {
+    fn mode(&self) -> AgentTransportMode {
+        AgentTransportMode::LocalSandbox
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn DeepAgentSession>, CoreError>> {
+        Box::pin(async move {
+            if self.kill_switch.is_tripped() {
+                return Err(CoreError::KillSwitchActive);
+            }
+            let mut child = self
+                .runner
+                .spawn_piped_child(&self.program, &self.args)
+                .map_err(CoreError::from)?;
+            spawn_stderr_drain(child.stderr.take());
+            let (stdout, stdin) = take_child_stdio_pipes(&mut child, "local sandbox")?;
+
+            let effective_cwd = self.session_cwd.clone().unwrap_or_else(|| {
+                if cfg!(target_os = "linux") {
+                    PathBuf::from("/scratch")
+                } else {
+                    self.runner.config().scratch_dir.clone()
+                }
+            });
+            let cfg_session = build_acp_session_config(
+                session_id,
+                AgentTransportMode::LocalSandbox,
+                effective_cwd,
+                Arc::clone(&self.gate),
+                Arc::clone(&self.kill_switch),
+                Arc::clone(&self.vault),
+                self.audit_store.as_ref(),
+                self.attestation.as_ref(),
+                self.prompt_timeout,
+            )?;
+
+            let session = open_acp_session_with_streams(cfg_session, stdout, stdin, Some(child))
+                .await
+                .map_err(CoreError::from)?;
+            Ok(Box::new(session) as Box<dyn DeepAgentSession>)
+        })
+    }
+}
+
+/// Transport 2: Hardened non-root OCI container runner (`docker` / `podman`) speaking
+/// persistent ACP v1 over stdio (`--cap-drop=ALL`, RO rootfs, cgroup limits).
+#[derive(Clone)]
+pub struct ContainerAgentTransport {
+    pub runner: Arc<HardenedContainerRunner>,
+    pub command: Vec<String>,
+    pub session_cwd: PathBuf,
+    pub gate: Arc<PolicyApprovalGate>,
+    pub kill_switch: Arc<AtomicKillSwitch>,
+    pub vault: Arc<dyn ArtifactVault>,
+    pub audit_store: Option<Arc<SqliteStore>>,
+    pub attestation: Option<RuntimePolicyAttestation>,
+    pub prompt_timeout: Duration,
+}
+
+impl ContainerAgentTransport {
+    /// Creates a hardened OCI container ACP transport.
+    pub fn new(
+        runner: Arc<HardenedContainerRunner>,
+        command: Vec<String>,
+        gate: Arc<PolicyApprovalGate>,
+        kill_switch: Arc<AtomicKillSwitch>,
+        vault: Arc<dyn ArtifactVault>,
+    ) -> Result<Self, InvestigateError> {
+        runner
+            .build_run_args(&command)
+            .map_err(|e| InvestigateError::Core(CoreError::from(e)))?;
+        Ok(Self {
+            runner,
+            command,
+            session_cwd: PathBuf::from("/scratch"),
+            gate,
+            kill_switch,
+            vault,
+            audit_store: None,
+            attestation: None,
+            prompt_timeout: Duration::from_secs(DEFAULT_PROMPT_TIMEOUT_SECS),
+        })
+    }
+
+    /// Attaches an audit ledger for persistent `Stage2GatewayCall` entries.
+    pub fn with_audit_store(mut self, store: Arc<SqliteStore>) -> Self {
+        self.audit_store = Some(store);
+        self
+    }
+
+    /// Returns the hardened container runtime arguments prior to execution.
+    pub fn preview_container_args(&self) -> Result<Vec<String>, InvestigateError> {
+        self.runner
+            .build_run_args(&self.command)
+            .map_err(|e| InvestigateError::Core(CoreError::from(e)))
+    }
+
+    /// Returns `true` unconditionally: `HardenedContainer` enforces host OCI isolation.
+    pub fn enforces_host_os_sandbox(&self) -> bool {
+        AgentTransportMode::HardenedContainer.enforces_host_os_sandbox()
+    }
+}
+
+impl AgentTransport for ContainerAgentTransport {
+    fn mode(&self) -> AgentTransportMode {
+        AgentTransportMode::HardenedContainer
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn DeepAgentSession>, CoreError>> {
+        Box::pin(async move {
+            if self.kill_switch.is_tripped() {
+                return Err(CoreError::KillSwitchActive);
+            }
+            let mut child = self
+                .runner
+                .spawn_piped_child(&self.command)
+                .map_err(CoreError::from)?;
+            spawn_stderr_drain(child.stderr.take());
+            let (stdout, stdin) = take_child_stdio_pipes(&mut child, "container")?;
+
+            let cfg_session = build_acp_session_config(
+                session_id,
+                AgentTransportMode::HardenedContainer,
+                self.session_cwd.clone(),
+                Arc::clone(&self.gate),
+                Arc::clone(&self.kill_switch),
+                Arc::clone(&self.vault),
+                self.audit_store.as_ref(),
+                self.attestation.as_ref(),
+                self.prompt_timeout,
+            )?;
+
+            let session = open_acp_session_with_streams(cfg_session, stdout, stdin, Some(child))
+                .await
+                .map_err(CoreError::from)?;
+            Ok(Box::new(session) as Box<dyn DeepAgentSession>)
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_acp_session_config(
+    session_id: &str,
+    transport_mode: AgentTransportMode,
+    cwd: PathBuf,
+    gate: Arc<PolicyApprovalGate>,
+    kill_switch: Arc<AtomicKillSwitch>,
+    vault: Arc<dyn ArtifactVault>,
+    audit_store: Option<&Arc<SqliteStore>>,
+    attestation: Option<&RuntimePolicyAttestation>,
+    prompt_timeout: Duration,
+) -> Result<AcpSessionConfig, CoreError> {
+    let mut cfg_session =
+        AcpSessionConfig::new(session_id, transport_mode, cwd, gate, kill_switch, vault)
+            .map_err(CoreError::from)?
+            .with_host_os_sandboxed(transport_mode.enforces_host_os_sandbox())
+            .with_prompt_timeout(prompt_timeout);
+    if let Some(store) = audit_store {
+        cfg_session = cfg_session.with_audit_store(Arc::clone(store));
+    }
+    if let Some(att) = attestation {
+        cfg_session = cfg_session.with_attestation(att.clone());
+    }
+    Ok(cfg_session)
+}
+
+fn take_child_stdio_pipes(
+    child: &mut Child,
+    label: &str,
+) -> Result<(tokio::process::ChildStdout, tokio::process::ChildStdin), CoreError> {
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| CoreError::Internal(format!("{label} child stdout pipe missing")))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| CoreError::Internal(format!("{label} child stdin pipe missing")))?;
+    Ok((stdout, stdin))
+}
+
+fn spawn_stderr_drain(maybe_stderr: Option<ChildStderr>) {
+    let Some(mut stderr) = maybe_stderr else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        let mut total = 0usize;
+        const MAX_DRAIN_BYTES: usize = 256 * 1024;
+        while total < MAX_DRAIN_BYTES {
+            match stderr.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => total = total.saturating_add(n),
+            }
+        }
+    });
 }
 
 impl AgentTransport for RemoteAcpAgentTransport {

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -9,7 +10,7 @@ use ikshaka_core::{
     ArtifactId, BlastRadiusTier, ChatboardHub, ContainmentActuator, ContainmentIntent,
     ContainmentReceipt, CoreError, EntityGraphEngine, EntityKind, EntityRef, ExtensionKind,
     ExtensionManager, ExtensionManifest, ExtensionState, IocWatchlistProposal, KillSwitch,
-    PostProvenance, SecurityProfile, WatchlistAction, canonical_json_sha256,
+    PostProvenance, SecurityProfile, WatchlistAction, canonical_json_sha256, sha256_hex,
     validate_human_operator_id,
 };
 use ikshaka_policy::{
@@ -37,6 +38,8 @@ use crate::proxy::{SandboxEgressProxy, ensure_ring_crypto_provider};
 const DEFAULT_READ_LIMIT: usize = 25;
 const MAX_SEARCH_LIMIT: usize = 50;
 const MAX_INCIDENT_LIMIT: usize = 100;
+const DEFAULT_SCRATCH_READ_BYTES: usize = 256 * 1024;
+const MAX_SCRATCH_READ_BYTES: usize = 1024 * 1024;
 
 /// Short-lived scoped Stage 2 session credential held in `Zeroizing<String>` RAM.
 ///
@@ -219,6 +222,7 @@ pub struct IkshakaMcpState {
     pub hybrid_gate: Option<Arc<HybridEgressGate>>,
     pseudonymizer: AsyncMutex<SessionPseudonymizer>,
     pub extension_manager: Option<Arc<dyn ExtensionManager>>,
+    pub sandbox_scratch_root: Option<PathBuf>,
     pub actuators: HashMap<ActuatorKind, Arc<dyn ContainmentActuator>>,
     stage1_attestation: RwLock<RuntimePolicyAttestation>,
 }
@@ -255,6 +259,7 @@ pub struct IkshakaMcpServerBuilder {
     hybrid_gate: Option<Arc<HybridEgressGate>>,
     pseudonymizer: Option<SessionPseudonymizer>,
     extension_manager: Option<Arc<dyn ExtensionManager>>,
+    sandbox_scratch_root: Option<PathBuf>,
     actuators: HashMap<ActuatorKind, Arc<dyn ContainmentActuator>>,
     stage1_attestation: RuntimePolicyAttestation,
 }
@@ -280,6 +285,7 @@ impl IkshakaMcpServerBuilder {
             hybrid_gate: None,
             pseudonymizer: None,
             extension_manager: None,
+            sandbox_scratch_root: None,
             actuators: HashMap::new(),
             stage1_attestation: RuntimePolicyAttestation::default(),
         }
@@ -321,6 +327,12 @@ impl IkshakaMcpServerBuilder {
         self
     }
 
+    /// Attaches the canonical sandbox `/scratch` directory root for `O_NOFOLLOW` reads.
+    pub fn with_sandbox_scratch_root(mut self, root: PathBuf) -> Self {
+        self.sandbox_scratch_root = Some(root);
+        self
+    }
+
     /// Registers a [`ContainmentActuator`] keyed by `actuator.actuator_kind()`.
     pub fn with_actuator(mut self, actuator: Arc<dyn ContainmentActuator>) -> Self {
         self.actuators.insert(actuator.actuator_kind(), actuator);
@@ -357,6 +369,7 @@ impl IkshakaMcpServerBuilder {
             hybrid_gate: self.hybrid_gate,
             pseudonymizer: AsyncMutex::new(pseudonymizer),
             extension_manager: self.extension_manager,
+            sandbox_scratch_root: self.sandbox_scratch_root,
             actuators: self.actuators,
             stage1_attestation: RwLock::new(self.stage1_attestation),
         });
@@ -542,6 +555,13 @@ pub struct QueryEntityGraphArgs {
 pub struct WebFetchGetArgs {
     pub session_token: String,
     pub url: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct ReadScratchFileArgs {
+    pub session_token: String,
+    pub relative_path: String,
+    pub max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -776,7 +796,7 @@ impl IkshakaMcpServer {
             if let Err(err) = self
                 .state
                 .approval_gate
-                .consume_ticket(&approval_req, t)
+                .verify_ticket(&approval_req, t)
                 .await
             {
                 self.record_audit(
@@ -1488,6 +1508,80 @@ impl IkshakaMcpServer {
             }
         }
     }
+
+    #[tool(
+        name = "read_scratch_file",
+        description = "Safely reads a regular file beneath the session sandbox scratch root using O_NOFOLLOW / reparse guards."
+    )]
+    async fn read_scratch_file(
+        &self,
+        Parameters(args): Parameters<ReadScratchFileArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let max_bytes = args
+            .max_bytes
+            .unwrap_or(DEFAULT_SCRATCH_READ_BYTES)
+            .clamp(1, MAX_SCRATCH_READ_BYTES);
+        let redacted = json!({
+            "relative_path": args.relative_path,
+            "max_bytes": max_bytes,
+        });
+        let args_sha = self.authorize_call("read_scratch_file", &args.session_token, &redacted)?;
+
+        let Some(root) = self.state.sandbox_scratch_root.clone() else {
+            self.record_audit("read_scratch_file", &args_sha, "deny:no_scratch_root", None);
+            return Err(McpError::invalid_request(
+                "sandbox_scratch_root is not configured on this gateway",
+                None,
+            ));
+        };
+
+        let rel = args.relative_path;
+        let rel_for_task = rel.clone();
+        let read_result = tokio::task::spawn_blocking(move || {
+            ikshaka_sandbox::read_sandbox_file_nofollow(&root, Path::new(&rel_for_task), max_bytes)
+        })
+        .await
+        .map_err(|e| McpError::internal_error(format!("scratch read worker failed: {e}"), None))?;
+
+        match read_result {
+            Ok(bytes) => {
+                self.record_audit("read_scratch_file", &args_sha, "allow", None);
+                let digest = sha256_hex(&bytes);
+                let payload = match String::from_utf8(bytes) {
+                    Ok(utf8_text) => json!({
+                        "relative_path": rel,
+                        "bytes_len": utf8_text.len(),
+                        "sha256": digest,
+                        "utf8_text": utf8_text,
+                    }),
+                    Err(non_utf8) => {
+                        let raw = non_utf8.into_bytes();
+                        let hex =
+                            raw.iter()
+                                .fold(String::with_capacity(raw.len() * 2), |mut s, b| {
+                                    use std::fmt::Write as _;
+                                    let _ = write!(&mut s, "{b:02x}");
+                                    s
+                                });
+                        json!({
+                            "relative_path": rel,
+                            "bytes_len": raw.len(),
+                            "sha256": digest,
+                            "payload_hex": hex,
+                        })
+                    }
+                };
+                Ok(CallToolResult::structured(payload))
+            }
+            Err(err) => {
+                self.record_audit("read_scratch_file", &args_sha, &format!("deny:{err}"), None);
+                Ok(CallToolResult::structured_error(json!({
+                    "error": "scratch_read_denied",
+                    "reason": err.to_string(),
+                })))
+            }
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -1836,7 +1930,7 @@ mod tests {
             .list_tools(Default::default())
             .await
             .expect("list tools");
-        assert_eq!(listed.tools.len(), 8);
+        assert_eq!(listed.tools.len(), 9);
 
         // Wrong token rejected at protocol boundary and logged.
         let bad_auth = client
