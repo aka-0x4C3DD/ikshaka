@@ -11,8 +11,8 @@ pub mod local;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use container::validate_container_mounts;
 pub use container::{ContainerRuntime, HardenedContainerRunner};
+use container::{validate_container_mounts, validate_posix_container_path};
 pub use env::{FORBIDDEN_SANDBOX_ENV_VARS, build_container_env, build_sanitized_env};
 pub use error::SandboxError;
 pub use fs_guard::{
@@ -238,12 +238,7 @@ pub fn validate_container_sandbox_config(
     for mount in &config.mounts {
         validate_clean_path("mounts.host_path", &mount.host_path)?;
         validate_clean_path("mounts.container_path", &mount.container_path)?;
-        if !mount.container_path.is_absolute() {
-            return Err(SandboxError::Validation {
-                field: "mounts.container_path".to_owned(),
-                reason: "container mount target must be an absolute path".to_owned(),
-            });
-        }
+        validate_posix_container_path(&mount.container_path)?;
     }
     if let Some(scratch) = &config.scratch_dir {
         validate_clean_path("scratch_dir", scratch)?;

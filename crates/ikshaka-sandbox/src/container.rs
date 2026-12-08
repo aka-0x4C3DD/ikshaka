@@ -124,8 +124,8 @@ impl HardenedContainerRunner {
 
         let mut mounts_scratch = false;
         for mount in &self.config.mounts {
-            let norm_target = normalize_lexical(&mount.container_path)?;
-            if norm_target == Path::new("/scratch") {
+            let norm_target = normalize_posix_container_path(&mount.container_path)?;
+            if norm_target == "/scratch" {
                 mounts_scratch = true;
             }
             let mode = if mount.read_only { "ro" } else { "rw" };
@@ -207,38 +207,62 @@ impl HardenedContainerRunner {
     }
 }
 
+/// Validates a container mount target as a POSIX absolute path (works uniformly on Linux, macOS, and Windows).
+pub(crate) fn validate_posix_container_path(path: &Path) -> Result<(), SandboxError> {
+    let raw = path.as_os_str().to_string_lossy();
+    if raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err(SandboxError::Validation {
+            field: "mounts.container_path".to_owned(),
+            reason: "container mount target must be free of NUL/control bytes".to_owned(),
+        });
+    }
+    if !raw.starts_with('/') || raw.contains('\\') || raw.contains(':') {
+        return Err(SandboxError::Validation {
+            field: "mounts.container_path".to_owned(),
+            reason: "container mount target must be an absolute POSIX path".to_owned(),
+        });
+    }
+    let _ = normalize_posix_container_path(path)?;
+    Ok(())
+}
+
 /// Validates container mounts against dangerous host/container targets and `-v` injection.
 pub(crate) fn validate_container_mounts(
     config: &ContainerSandboxConfig,
 ) -> Result<(), SandboxError> {
     for mount in &config.mounts {
         reject_colon_outside_drive(&mount.host_path, "mounts.host_path")?;
-        reject_colon_outside_drive(&mount.container_path, "mounts.container_path")?;
+        validate_posix_container_path(&mount.container_path)?;
 
         let norm_host = normalize_lexical(&mount.host_path)?;
-        let norm_container = normalize_lexical(&mount.container_path)?;
+        let norm_container = normalize_posix_container_path(&mount.container_path)?;
 
-        for candidate in [&norm_host, &norm_container] {
-            if is_under_any(candidate, ALWAYS_FORBIDDEN_PATHS) {
-                return Err(SandboxError::PolicyViolation {
-                    rule: "sandbox.forbidden_container_mount".to_owned(),
-                    reason: format!(
-                        "mounting container runtime socket `{}` is strictly forbidden",
-                        candidate.display()
-                    ),
-                });
-            }
-            if !mount.read_only
-                && (candidate == Path::new("/") || is_under_any(candidate, SENSITIVE_RW_PREFIXES))
-            {
-                return Err(SandboxError::PolicyViolation {
-                    rule: "sandbox.forbidden_rw_mount".to_owned(),
-                    reason: format!(
-                        "read-write container mount targeting sensitive path `{}` is forbidden",
-                        candidate.display()
-                    ),
-                });
-            }
+        if is_under_any_posix(&norm_container, ALWAYS_FORBIDDEN_PATHS)
+            || is_under_any(&norm_host, ALWAYS_FORBIDDEN_PATHS)
+        {
+            return Err(SandboxError::PolicyViolation {
+                rule: "sandbox.forbidden_container_mount".to_owned(),
+                reason: format!(
+                    "mounting container runtime socket `{}` -> `{}` is strictly forbidden",
+                    norm_host.display(),
+                    norm_container
+                ),
+            });
+        }
+        if !mount.read_only
+            && (norm_container == "/"
+                || is_under_any_posix(&norm_container, SENSITIVE_RW_PREFIXES)
+                || norm_host == Path::new("/")
+                || is_under_any(&norm_host, SENSITIVE_RW_PREFIXES))
+        {
+            return Err(SandboxError::PolicyViolation {
+                rule: "sandbox.forbidden_rw_mount".to_owned(),
+                reason: format!(
+                    "read-write container mount targeting sensitive path `{}` -> `{}` is forbidden",
+                    norm_host.display(),
+                    norm_container
+                ),
+            });
         }
     }
 
@@ -260,6 +284,37 @@ pub(crate) fn validate_container_mounts(
     }
 
     Ok(())
+}
+
+fn normalize_posix_container_path(path: &Path) -> Result<String, SandboxError> {
+    let raw = path.as_os_str().to_string_lossy();
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                return Err(SandboxError::PolicyViolation {
+                    rule: "sandbox.path_traversal".to_owned(),
+                    reason: format!("container mount path `{raw}` must not contain `..`"),
+                });
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        Ok("/".to_owned())
+    } else {
+        Ok(format!("/{}", parts.join("/")))
+    }
+}
+
+fn is_under_any_posix(norm_path: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| {
+        norm_path == *prefix
+            || (norm_path.len() > prefix.len()
+                && norm_path.starts_with(prefix)
+                && norm_path.as_bytes()[prefix.len()] == b'/')
+    })
 }
 
 fn reject_colon_outside_drive(path: &Path, field: &str) -> Result<(), SandboxError> {

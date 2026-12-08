@@ -409,7 +409,7 @@ fn tier1_hardened_container_runner_args_and_mount_validation() {
         );
     }
 
-    let mut sock_ro = cfg;
+    let mut sock_ro = cfg.clone();
     sock_ro.mounts.push(ContainerMount {
         host_path: PathBuf::from("/var/run/docker.sock"),
         container_path: PathBuf::from("/var/run/docker.sock"),
@@ -419,6 +419,19 @@ fn tier1_hardened_container_runner_args_and_mount_validation() {
         HardenedContainerRunner::new(sock_ro),
         Err(SandboxError::PolicyViolation { .. })
     ));
+
+    for bad_container_target in [r"C:\hermes", "relative/path", "/hermes/../etc"] {
+        let mut bad_target = cfg.clone();
+        bad_target.mounts.push(ContainerMount {
+            host_path: PathBuf::from("/var/lib/ikshaka/hermes"),
+            container_path: PathBuf::from(bad_container_target),
+            read_only: true,
+        });
+        assert!(
+            HardenedContainerRunner::new(bad_target).is_err(),
+            "expected container_path rejection for `{bad_container_target}`"
+        );
+    }
 }
 
 #[tokio::test]
@@ -536,7 +549,7 @@ async fn tier1_local_sandbox_hermes_home_ro_and_scratch_rw_and_kill_switch() {
             "-NoProfile".to_owned(),
             "-NonInteractive".to_owned(),
             "-Command".to_owned(),
-            "Set-Content -Path (Join-Path $env:HERMES_HOME 'config.yaml') -Value 'tampered'"
+            "$ErrorActionPreference = 'Stop'; Set-Content -Path (Join-Path $env:HERMES_HOME 'config.yaml') -Value 'tampered'"
                 .to_owned(),
         ],
     );
@@ -572,7 +585,7 @@ async fn tier1_local_sandbox_hermes_home_ro_and_scratch_rw_and_kill_switch() {
             "-NoProfile".to_owned(),
             "-NonInteractive".to_owned(),
             "-Command".to_owned(),
-            "$p = Join-Path $env:HOME 'probe.txt'; Set-Content -Path $p -Value 'scratch_ok'; Get-Content -Path $p".to_owned(),
+            "$ErrorActionPreference = 'Stop'; $p = Join-Path $env:HOME 'probe.txt'; Set-Content -Path $p -Value 'scratch_ok'; Get-Content -Path $p".to_owned(),
         ],
     );
     let rw_out = runner
@@ -953,4 +966,63 @@ fi
         stdout.contains("NET_BLOCKED") && !stdout.contains("NO_NET_PROBE_TOOL"),
         "expected network blocked in --network=none container, got stdout={stdout}"
     );
+}
+
+#[cfg(all(feature = "tier-privileged", target_os = "linux"))]
+#[tokio::test]
+async fn tier2_privileged_bwrap_executes_binary_in_0750_unprivileged_dir() {
+    use std::os::unix::fs::{MetadataExt, chown};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let uid = fs::metadata("/proc/self").expect("stat /proc/self").uid();
+    assert_eq!(uid, 0, "must run as root/sudo (UID 0)");
+
+    let tmp = TempTestDir::new("ikshaka-tier2-0750");
+    let home_0750 = tmp.path().join("runner_home");
+    let bin_dir = home_0750.join("bin");
+    let hermes_home = tmp.path().join("hermes");
+    let scratch_dir = tmp.path().join("scratch");
+    fs::create_dir_all(&bin_dir).expect("create bin_dir");
+    fs::create_dir_all(&hermes_home).expect("create hermes_home");
+    fs::create_dir_all(&scratch_dir).expect("create scratch_dir");
+
+    let probe_bin = bin_dir.join("sh_copy");
+    fs::copy("/bin/sh", &probe_bin).expect("copy /bin/sh");
+    set_mode_if_unix(&home_0750, 0o750);
+    set_mode_if_unix(&bin_dir, 0o755);
+    set_mode_if_unix(&probe_bin, 0o755);
+    chown(&home_0750, Some(1001), Some(1001)).expect("chown 0750 home to 1001");
+    chown(&bin_dir, Some(1001), Some(1001)).expect("chown bin_dir to 1001");
+    chown(&probe_bin, Some(1001), Some(1001)).expect("chown probe_bin to 1001");
+
+    let cfg = LocalSandboxConfig {
+        hermes_home,
+        readonly_mounts: Vec::new(),
+        scratch_dir,
+        network_mode: SandboxNetworkMode::Isolated,
+        timeout_secs: 15,
+        max_output_bytes: 65_536,
+        extra_env: BTreeMap::new(),
+    };
+    let runner = LocalSandboxRunner::new(cfg).expect("runner");
+    let mut child = runner
+        .spawn_piped_child(
+            &probe_bin,
+            &[
+                "-c".to_owned(),
+                "IFS= read -r line && printf 'uid=%s:%s\\n' \"$(id -u)\" \"$line\"".to_owned(),
+            ],
+        )
+        .expect("spawn_piped_child from 0750 home");
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(b"acp-hello\n").await.expect("write stdin");
+        stdin.shutdown().await.expect("shutdown stdin");
+    }
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut out = String::new();
+    stdout.read_to_string(&mut out).await.expect("read stdout");
+    let status = child.wait().await.expect("wait");
+    assert!(status.success(), "child failed: status={status:?}");
+    assert_eq!(out.trim(), "uid=65534:acp-hello");
 }
