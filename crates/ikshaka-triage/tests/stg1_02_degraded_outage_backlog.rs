@@ -174,6 +174,40 @@ fn make_event(
     severity: Severity,
     ts: chrono::DateTime<Utc>,
 ) -> EventEnvelope {
+    make_event_with_rule(host, src_ip, dst_ip, dst_port, severity, ts, None)
+}
+
+fn make_event_with_rule(
+    host: &str,
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    dst_port: u16,
+    severity: Severity,
+    ts: chrono::DateTime<Utc>,
+    rule_id: Option<&str>,
+) -> EventEnvelope {
+    let mut entities = vec![
+        EntityRef {
+            kind: EntityKind::Host,
+            id: host.to_owned(),
+            label: host.to_owned(),
+            attributes: BTreeMap::new(),
+        },
+        EntityRef {
+            kind: EntityKind::Ip,
+            id: Ipv4Addr::from(dst_ip).to_string(),
+            label: Ipv4Addr::from(dst_ip).to_string(),
+            attributes: BTreeMap::new(),
+        },
+    ];
+    if let Some(rule) = rule_id {
+        entities.push(EntityRef {
+            kind: EntityKind::Rule,
+            id: rule.to_owned(),
+            label: rule.to_owned(),
+            attributes: BTreeMap::new(),
+        });
+    }
     EventEnvelope::new(EventEnvelopeInput {
         ingest_ts: ts,
         source_ts: ts,
@@ -183,20 +217,7 @@ fn make_event(
         tenant_scope: "prod".to_owned(),
         severity,
         confidence: 0.92,
-        entities: vec![
-            EntityRef {
-                kind: EntityKind::Host,
-                id: host.to_owned(),
-                label: host.to_owned(),
-                attributes: BTreeMap::new(),
-            },
-            EntityRef {
-                kind: EntityKind::Ip,
-                id: Ipv4Addr::from(dst_ip).to_string(),
-                label: Ipv4Addr::from(dst_ip).to_string(),
-                attributes: BTreeMap::new(),
-            },
-        ],
+        entities,
         network_tuple: Some(NetworkTuple {
             src_ip: IpAddr::V4(Ipv4Addr::from(src_ip)),
             src_port: 50001,
@@ -300,13 +321,14 @@ async fn stg1_02_outage_pins_critical_high_spills_medium_and_drains_idempotently
     let calls_at_trip = state.calls.load(Ordering::SeqCst);
     let beacon_burst: Vec<EventEnvelope> = (0..4)
         .map(|i| {
-            make_event(
+            make_event_with_rule(
                 "srv-beacon-03",
                 [10, 50, 0, 14],
                 [203, 0, 113, 12],
                 8080,
                 Severity::Medium,
                 now + TimeDelta::seconds(10 * i),
+                Some("suricata:c2_beacon"),
             )
         })
         .collect();
