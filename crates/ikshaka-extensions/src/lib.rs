@@ -4,12 +4,16 @@
 //! hash-chained auditing, and rollback.
 
 pub mod error;
+mod fs_util;
+pub mod manager;
+mod scanner;
 
 pub use error::ExtensionError;
 use ikshaka_core::{ArtifactId, ExtensionKind, ExtensionManifest, ExtensionState};
 use ikshaka_storage::AuditPayload;
+pub use manager::{ExtensionPreviewReport, IsolatedExtensionManager};
+use scanner::{require_clean_non_empty, validate_common_metadata};
 use serde::{Deserialize, Serialize};
-use url::Url;
 
 /// Operator-facing extension discovery preview prior to off-sandbox quarantine and approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,50 +46,15 @@ impl ExtensionPreview {
 
     /// Validates identifier safety, `https://` source URL, SHA-256 lockfile format, and declared metadata.
     pub fn validate(&self) -> Result<(), ExtensionError> {
-        validate_safe_extension_id(&self.id)?;
-        require_clean_non_empty("name", &self.name)?;
-        require_clean_non_empty("version", &self.version)?;
-
-        if let Some(raw_url) = &self.source_url {
-            let parsed = Url::parse(raw_url).map_err(|e| ExtensionError::Validation {
-                field: "source_url".to_owned(),
-                reason: format!("invalid URL: {e}"),
-            })?;
-            if parsed.scheme() != "https" || parsed.host_str().is_none() {
-                return Err(ExtensionError::PolicyViolation {
-                    rule: "extensions.https_source_required".to_owned(),
-                    reason: "extension source_url must use https:// with a valid host".to_owned(),
-                });
-            }
-            if !parsed.username().is_empty() || parsed.password().is_some() {
-                return Err(ExtensionError::PolicyViolation {
-                    rule: "extensions.userinfo_disallowed".to_owned(),
-                    reason: "extension source_url must not contain userinfo".to_owned(),
-                });
-            }
-        }
-
-        if let Some(digest) = &self.lockfile_sha256
-            && (digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            return Err(ExtensionError::Validation {
-                field: "lockfile_sha256".to_owned(),
-                reason: "lockfile_sha256 must be a 64-character hex SHA-256 digest".to_owned(),
-            });
-        }
-
-        for perm in &self.declared_permissions {
-            require_clean_non_empty("declared_permissions", perm)?;
-        }
-        for domain in &self.allowed_domains {
-            require_clean_non_empty("allowed_domains", domain)?;
-            if domain.chars().any(char::is_whitespace) {
-                return Err(ExtensionError::Validation {
-                    field: "allowed_domains".to_owned(),
-                    reason: format!("domain `{domain}` must not contain whitespace"),
-                });
-            }
-        }
+        validate_common_metadata(
+            &self.id,
+            &self.name,
+            &self.version,
+            self.source_url.as_deref(),
+            self.lockfile_sha256.as_deref(),
+            &self.declared_permissions,
+            &self.allowed_domains,
+        )?;
         for dep in &self.dependencies {
             require_clean_non_empty("dependencies", dep)?;
         }
@@ -124,35 +93,6 @@ impl ExtensionPreview {
             self.into_manifest(state, previous_version)?,
         ))
     }
-}
-
-fn validate_safe_extension_id(id: &str) -> Result<(), ExtensionError> {
-    let trimmed = id.trim();
-    if trimmed.is_empty()
-        || trimmed != id
-        || trimmed.contains("..")
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(ExtensionError::PolicyViolation {
-            rule: "extensions.safe_identifier".to_owned(),
-            reason: format!("invalid or unsafe extension identifier `{id}`"),
-        });
-    }
-    Ok(())
-}
-
-fn require_clean_non_empty(field: &str, value: &str) -> Result<(), ExtensionError> {
-    if value.trim().is_empty() || value.chars().any(char::is_control) {
-        return Err(ExtensionError::Validation {
-            field: field.to_owned(),
-            reason: "must be non-empty and free of control characters".to_owned(),
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]
