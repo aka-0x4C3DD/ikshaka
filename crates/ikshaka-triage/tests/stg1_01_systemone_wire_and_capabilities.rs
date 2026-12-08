@@ -1,9 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -26,12 +30,24 @@ use ikshaka_policy::{
 use ikshaka_storage::{IncidentStatus, SqliteStore};
 use serde_json::{Value, json};
 use systemone_core::{EntryType, Questions, SystemOneRequest, choice, score};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
 use uuid::Uuid;
+
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
+};
+use rustls::ServerConfig;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 use ikshaka_triage::coscore::CoScoreRateLimit;
 use ikshaka_triage::prefilter::apply_watchlist_proposal_governed;
+use ikshaka_triage::profile::System1DangerZone;
 use ikshaka_triage::{
     CoScoreBatchRequest, CoScoreItem, CoScorer, MAX_COSCORE_BATCH_SIZE, PreFilter,
     PreFilterDecision, Stage1TriageEngine, System1Client, System1EndpointKind,
@@ -132,6 +148,7 @@ struct System1WireServerState {
     naive_injection_vulnerable: Arc<AtomicBool>,
     calls: Arc<AtomicUsize>,
     seen_bodies: Arc<Mutex<Vec<Value>>>,
+    seen_long_ctx_headers: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 impl System1WireServerState {
@@ -143,6 +160,7 @@ impl System1WireServerState {
             naive_injection_vulnerable: Arc::new(AtomicBool::new(false)),
             calls: Arc::new(AtomicUsize::new(0)),
             seen_bodies: Arc::new(Mutex::new(Vec::new())),
+            seen_long_ctx_headers: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -162,9 +180,15 @@ async fn handle_models() -> (StatusCode, Json<Value>) {
 
 async fn handle_systemone(
     State(state): State<System1WireServerState>,
+    req_headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> (StatusCode, HeaderMap, Json<Value>) {
     state.calls.fetch_add(1, Ordering::SeqCst);
+    let dz_header = req_headers
+        .get("typesafe-danger-zone-long-context")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    state.seen_long_ctx_headers.lock().await.push(dz_header);
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-typesafe-request-id",
@@ -282,6 +306,173 @@ fn spawn_tcp_systemone(state: System1WireServerState) -> (SocketAddr, tokio::tas
         let _ = axum::serve(listener, app).await;
     });
     (addr, handle)
+}
+
+enum LazyTlsState {
+    Handshaking(Pin<Box<dyn Future<Output = std::io::Result<TlsStream<TcpStream>>> + Send>>),
+    Ready(Box<TlsStream<TcpStream>>),
+    Failed,
+}
+
+struct LazyTlsStream {
+    state: LazyTlsState,
+}
+
+impl LazyTlsStream {
+    fn new(fut: tokio_rustls::Accept<TcpStream>) -> Self {
+        Self {
+            state: LazyTlsState::Handshaking(Box::pin(fut)),
+        }
+    }
+}
+
+impl AsyncRead for LazyTlsStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        loop {
+            match &mut self.state {
+                LazyTlsState::Handshaking(fut) => match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(stream)) => self.state = LazyTlsState::Ready(Box::new(stream)),
+                    Poll::Ready(Err(err)) => {
+                        self.state = LazyTlsState::Failed;
+                        return Poll::Ready(Err(err));
+                    }
+                },
+                LazyTlsState::Ready(stream) => return Pin::new(stream.as_mut()).poll_read(cx, buf),
+                LazyTlsState::Failed => {
+                    return Poll::Ready(Err(std::io::Error::other("TLS handshake failed")));
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for LazyTlsStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        loop {
+            match &mut self.state {
+                LazyTlsState::Handshaking(fut) => match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(stream)) => self.state = LazyTlsState::Ready(Box::new(stream)),
+                    Poll::Ready(Err(err)) => {
+                        self.state = LazyTlsState::Failed;
+                        return Poll::Ready(Err(err));
+                    }
+                },
+                LazyTlsState::Ready(stream) => {
+                    return Pin::new(stream.as_mut()).poll_write(cx, buf);
+                }
+                LazyTlsState::Failed => {
+                    return Poll::Ready(Err(std::io::Error::other("TLS handshake failed")));
+                }
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut self.state {
+            LazyTlsState::Handshaking(_) => Poll::Pending,
+            LazyTlsState::Ready(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+            LazyTlsState::Failed => Poll::Ready(Err(std::io::Error::other("TLS handshake failed"))),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut self.state {
+            LazyTlsState::Handshaking(_) => Poll::Ready(Ok(())),
+            LazyTlsState::Ready(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+            LazyTlsState::Failed => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+struct TlsTcpListener {
+    tcp: TcpListener,
+    acceptor: TlsAcceptor,
+}
+
+impl axum::serve::Listener for TlsTcpListener {
+    type Io = LazyTlsStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.tcp.accept().await {
+                Ok((stream, addr)) => {
+                    return (LazyTlsStream::new(self.acceptor.accept(stream)), addr);
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.tcp.local_addr()
+    }
+}
+
+fn spawn_https_systemone(
+    state: System1WireServerState,
+) -> (SocketAddr, String, tokio::task::JoinHandle<()>) {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let ca_key = KeyPair::generate().expect("ca key");
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "ikshaka-stg1-ca");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca self-sign");
+    let issuer = Issuer::from_params(&ca_params, &ca_key);
+
+    let srv_key = KeyPair::generate().expect("srv key");
+    let mut srv_params =
+        CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+            .expect("srv params");
+    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    srv_params
+        .distinguished_name
+        .push(DnType::CommonName, "localhost");
+    let srv_cert = srv_params.signed_by(&srv_key, &issuer).expect("srv sign");
+
+    let cert_der = CertificateDer::from_pem_slice(srv_cert.pem().as_bytes()).expect("cert der");
+    let key_der =
+        PrivateKeyDer::from_pem_slice(srv_key.serialize_pem().as_bytes()).expect("key der");
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut srv_cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .expect("server tls cfg");
+    srv_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+
+    let app = Router::new()
+        .route("/v1/models", get(handle_models))
+        .route("/v1/systemone", post(handle_systemone))
+        .with_state(state);
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind https");
+    std_listener.set_nonblocking(true).expect("nonblocking");
+    let addr = std_listener.local_addr().expect("addr");
+    let tcp = TcpListener::from_std(std_listener).expect("tokio listener");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(TlsTcpListener { tcp, acceptor }, app).await;
+    });
+    (addr, ca_cert.pem(), handle)
 }
 
 fn pcap_packets_to_envelopes(
@@ -1325,4 +1516,214 @@ async fn stg1_01_prefilter_dedup_100x_asymmetric_watchlist_replay_and_coscore_ra
     assert_eq!(posts[0].provenance, PostProvenance::Stage1);
 
     tcp_srv.abort();
+}
+
+#[tokio::test]
+async fn stg1_01_root_prioritization_20_suppressed_info_hosts_do_not_starve_lateral_medium_host() {
+    let state = System1WireServerState::new("benign", 0.96);
+    let (addr, srv_handle) = spawn_tcp_systemone(state);
+
+    let tmp = TempDirGuard::new("stg1-01-root-prio");
+    let sqlite = Arc::new(SqliteStore::open(tmp.path().join("prio.sqlite3")).unwrap());
+    let profile = System1EndpointProfile::kev_small(
+        "prio-kev",
+        System1TransportConfig::HttpUrl(format!("http://127.0.0.1:{}", addr.port())),
+        "kev-4b",
+    )
+    .with_calibrated(true);
+    let client = Arc::new(System1Client::new(profile, None).unwrap());
+    let graph = Arc::new(SlidingEntityGraph::default());
+    let engine = Stage1TriageEngine::new(client, graph.clone()).with_sqlite(sqlite);
+
+    let now = Utc::now();
+    // Seed 2nd lateral hop (`10.20.1.2 -> 10.20.1.3`) in the graph prior to the noisy batch.
+    let pivot_ev = make_event(TestEventSpec {
+        host: "host-lat-pivot",
+        src_ip: [10, 20, 1, 2],
+        dst_ip: [10, 20, 1, 3],
+        dst_port: 445,
+        tenant_scope: "prod",
+        severity: Severity::Info,
+        cmdline: None,
+        extra_entities: Vec::new(),
+        mitre_tactics: Vec::new(),
+        ingest_ts: now - TimeDelta::seconds(5),
+    });
+    graph.ingest_event_sync(&pivot_ev).unwrap();
+
+    // Warm up PreFilter cache with 20 distinct Info hosts so the next identical 20 are all suppressed.
+    let warmup_info: Vec<EventEnvelope> = (0..20_u8)
+        .map(|i| {
+            make_event(TestEventSpec {
+                host: &format!("info-noise-{i:02}"),
+                src_ip: [10, 25, 0, 10 + i],
+                dst_ip: [93, 184, 216, 100 + i],
+                dst_port: 80,
+                tenant_scope: "prod",
+                severity: Severity::Info,
+                cmdline: None,
+                extra_entities: Vec::new(),
+                mitre_tactics: Vec::new(),
+                ingest_ts: now,
+            })
+        })
+        .collect();
+    let snap = graph.snapshot(None, 32).await.unwrap();
+    let _ = engine.classify(&snap, &warmup_info).await.unwrap();
+
+    // Next batch places 20 suppressed Info hosts FIRST, then host #21 (`host-lat-21`, Medium 2-hop lateral).
+    let mut mixed_batch: Vec<EventEnvelope> = (0..20_u8)
+        .map(|i| {
+            make_event(TestEventSpec {
+                host: &format!("info-noise-{i:02}"),
+                src_ip: [10, 25, 0, 10 + i],
+                dst_ip: [93, 184, 216, 100 + i],
+                dst_port: 80,
+                tenant_scope: "prod",
+                severity: Severity::Info,
+                cmdline: None,
+                extra_entities: Vec::new(),
+                mitre_tactics: Vec::new(),
+                ingest_ts: now + TimeDelta::seconds(1),
+            })
+        })
+        .collect();
+    mixed_batch.push(make_event(TestEventSpec {
+        host: "host-lat-21",
+        src_ip: [10, 20, 1, 1],
+        dst_ip: [10, 20, 1, 2],
+        dst_port: 22,
+        tenant_scope: "prod",
+        severity: Severity::Medium,
+        cmdline: None,
+        extra_entities: Vec::new(),
+        mitre_tactics: vec!["lateral-movement".to_owned()],
+        ingest_ts: now + TimeDelta::seconds(1),
+    }));
+
+    let verdict = engine.classify(&snap, &mixed_batch).await.unwrap();
+    assert_eq!(
+        verdict.outcome,
+        TriageOutcome::EscalateStage2,
+        "20 suppressed Info hosts must never starve host #21 Medium 2-hop lateral floor"
+    );
+    assert!(
+        verdict
+            .rule_ids
+            .iter()
+            .any(|r| r.contains("lateral_movement_hops")),
+        "expected lateral_movement_hops floor reason, got {:?}",
+        verdict.rule_ids
+    );
+
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn stg1_01_cloud_jev_danger_zone_long_context_exceeding_48k_via_engine_and_coscorer() {
+    let state = System1WireServerState::new("escalate_stage2", 0.94);
+    let (addr, ca_pem, srv_handle) = spawn_https_systemone(state.clone());
+
+    let tmp = TempDirGuard::new("stg1-01-cloud-dz");
+    let sqlite = Arc::new(SqliteStore::open(tmp.path().join("dz.sqlite3")).unwrap());
+    let hub = SqliteChatboardHub {
+        sqlite: sqlite.clone(),
+    };
+    let gate_a = Arc::new(PolicyApprovalGate::new(
+        SecurityProfile::Balanced,
+        ProtectedAssets::default(),
+        Arc::new(AtomicKillSwitch::default()),
+    ));
+    let hybrid_gate = Arc::new(HybridEgressGate::new(gate_a));
+
+    let mut cloud_profile = System1EndpointProfile::cloud_jev(
+        "cloud-jev-dz",
+        format!("https://127.0.0.1:{}", addr.port()),
+        "jev-latest",
+    )
+    .with_calibrated(true)
+    .with_custom_ca_pem(ca_pem);
+    cloud_profile.max_tokens = 120_000;
+
+    // Default System1DangerZone denies >48k profile cleanly.
+    assert!(matches!(
+        System1Client::new(cloud_profile.clone(), None),
+        Err(TriageError::TokenBudgetExceeded { limit: 48_000, .. })
+    ));
+
+    let dz = System1DangerZone {
+        danger_zone_long_context: true,
+        danger_zone_images: false,
+    };
+    let client = Arc::new(
+        System1Client::new_with_danger_zone(cloud_profile, None, dz)
+            .expect("CloudJev client with danger_zone_long_context"),
+    );
+
+    // >48k token payload (~50,024 tokens, <=120,000, clean of secrets/PII)
+    let long_payload = "a ".repeat(50_000);
+    let now = Utc::now();
+
+    // 1. Stage1TriageEngine forwards danger_zone into condense_with_danger_zone
+    let graph = Arc::new(SlidingEntityGraph::default());
+    let engine = Stage1TriageEngine::new(client.clone(), graph.clone())
+        .with_sqlite(sqlite.clone())
+        .with_hybrid_gate(hybrid_gate.clone());
+    let snap = graph.snapshot(None, 32).await.unwrap();
+    let long_ev = make_event(TestEventSpec {
+        host: "ws-dz-01",
+        src_ip: [10, 40, 0, 1],
+        dst_ip: [198, 51, 100, 99],
+        dst_port: 443,
+        tenant_scope: "prod",
+        severity: Severity::Medium,
+        cmdline: Some(&long_payload),
+        extra_entities: Vec::new(),
+        mitre_tactics: vec!["execution".to_owned()],
+        ingest_ts: now,
+    });
+    let verdict = engine
+        .classify(&snap, &[long_ev])
+        .await
+        .expect("engine must forward danger_zone_long_context for >48k CloudJev windows");
+    assert_eq!(verdict.outcome, TriageOutcome::EscalateStage2);
+
+    // 2. CoScorer forwards danger_zone into validate_request_capabilities_with_danger_zone
+    let scorer = CoScorer::new(client);
+    let mut pseudo = SessionPseudonymizer::new().unwrap();
+    let batch = CoScoreBatchRequest {
+        session_id: "sess-dz".to_owned(),
+        max_items: 1,
+        items: vec![CoScoreItem {
+            item_id: "item-dz-1".to_owned(),
+            summary: long_payload,
+            entities: vec![EntityRef {
+                kind: EntityKind::Host,
+                id: "ws-dz-02".to_owned(),
+                label: "ws-dz-02".to_owned(),
+                attributes: BTreeMap::new(),
+            }],
+            question: "escalate?".to_owned(),
+        }],
+    };
+    let co_resp = scorer
+        .score_with_stage1(
+            &batch,
+            Some(&hub),
+            Some(&sqlite),
+            Some(&hybrid_gate),
+            Some(&mut pseudo),
+        )
+        .await
+        .expect("CoScorer must forward danger_zone_long_context for >48k CloudJev items");
+    assert_eq!(co_resp.cards.len(), 1);
+
+    let seen_headers = state.seen_long_ctx_headers.lock().await;
+    assert_eq!(seen_headers.len(), 2);
+    assert!(
+        seen_headers.iter().all(|h| h.as_deref() == Some("true")),
+        "expected typesafe-danger-zone-long-context=true on both requests: {seen_headers:?}"
+    );
+
+    srv_handle.abort();
 }

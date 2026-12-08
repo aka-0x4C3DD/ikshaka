@@ -10,16 +10,19 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{TimeDelta, Utc};
-use ikshaka_bus::{BusConfig, DurableOutbox, PriorityEventBus};
+use ikshaka_bus::{
+    BusConfig, DurableOutbox, OutboxKind, OutboxPayload, OutboxStatus, PriorityEventBus,
+};
 use ikshaka_core::{
-    BusPayload, BusPriority, EntityGraphEngine, EntityKind, EntityRef, EventBus, EventEnvelope,
-    EventEnvelopeInput, NetworkTuple, RedactionState, SecurityProfile, Severity, SourceKind,
-    System1Classifier, TriageOutcome,
+    BusMessage, BusPayload, BusPriority, EntityGraphEngine, EntityKind, EntityRef, EventBus,
+    EventEnvelope, EventEnvelopeInput, HaltSignal, NetworkTuple, RedactionState, SecurityProfile,
+    Severity, SourceKind, System1Classifier, TriageOutcome,
 };
 use ikshaka_graph::SlidingEntityGraph;
 use ikshaka_storage::{IncidentStatus, SqliteStore};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use ikshaka_triage::{
@@ -54,6 +57,7 @@ struct OutageServerState {
     status_code: Arc<AtomicUsize>,
     fail_after_n_ok: Arc<AtomicUsize>,
     calls: Arc<AtomicUsize>,
+    default_choice: Arc<Mutex<String>>,
 }
 
 impl OutageServerState {
@@ -62,6 +66,7 @@ impl OutageServerState {
             status_code: Arc::new(AtomicUsize::new(usize::from(status_code))),
             fail_after_n_ok: Arc::new(AtomicUsize::new(0)),
             calls: Arc::new(AtomicUsize::new(0)),
+            default_choice: Arc::new(Mutex::new("escalate_stage2".to_owned())),
         }
     }
 }
@@ -112,6 +117,8 @@ async fn handle_systemone(
         .and_then(|v| v.as_str())
         .unwrap_or("kev-4b")
         .to_owned();
+    let selected = state.default_choice.lock().await.clone();
+    let other_prob = ((1.0_f64 - 0.95_f64) / 3.0_f64).clamp(0.0, 1.0);
     let mut answers = serde_json::Map::new();
     if let Some(qs) = body.get("questions").and_then(|v| v.as_object()) {
         if qs.contains_key("triage_verdict") {
@@ -119,13 +126,13 @@ async fn handle_systemone(
                 "triage_verdict".to_owned(),
                 json!({
                     "type": "choice",
-                    "choice": "escalate_stage2",
-                    "confidence": 0.91,
+                    "choice": selected,
+                    "confidence": 0.95,
                     "probabilities": {
-                        "benign": 0.03,
-                        "immediate_containment": 0.03,
-                        "escalate_stage2": 0.91,
-                        "insufficient": 0.03
+                        "benign": if selected == "benign" { 0.95 } else { other_prob },
+                        "immediate_containment": if selected == "immediate_containment" { 0.95 } else { other_prob },
+                        "escalate_stage2": if selected == "escalate_stage2" { 0.95 } else { other_prob },
+                        "insufficient": if selected == "insufficient" { 0.95 } else { other_prob }
                     }
                 }),
             );
@@ -385,6 +392,7 @@ async fn stg1_02_outage_pins_critical_high_spills_medium_and_drains_idempotently
     let partial_report = engine.drain_backlog_on_recovery().await.unwrap();
     assert_eq!(partial_report.drained_count, 2);
     assert!(partial_report.still_degraded);
+    assert!(engine.is_degraded());
     assert!(partial_report.requeued_count >= 1);
     assert_eq!(outbox.acked_count().unwrap(), 2);
 
@@ -512,4 +520,151 @@ async fn stg1_02_blackholed_endpoint_and_429_trip_breaker_fail_closed() {
     assert_eq!(outbox.active_count().unwrap(), 1);
 
     srv_429.abort();
+}
+
+#[tokio::test]
+async fn stg1_02_partial_recovery_failure_honors_threshold_cooldown_order_and_kill_switch() {
+    let state = OutageServerState::new(503);
+    let (addr, srv_handle) = spawn_outage_server(state.clone());
+
+    let tmp = TempDirGuard::new("stg1-02-partial-rem");
+    let sqlite = Arc::new(SqliteStore::open(tmp.path().join("rem.sqlite3")).unwrap());
+    let outbox = Arc::new(DurableOutbox::open(tmp.path().join("rem.redb")).unwrap());
+
+    let profile = System1EndpointProfile::kev_small(
+        "rem-kev",
+        System1TransportConfig::HttpUrl(format!("http://127.0.0.1:{}", addr.port())),
+        "kev-4b",
+    )
+    .with_calibrated(true);
+    let client = Arc::new(System1Client::new(profile, None).unwrap());
+    let graph = Arc::new(SlidingEntityGraph::default());
+    let engine = Stage1TriageEngine::new(client, graph.clone())
+        .with_sqlite(sqlite.clone())
+        .with_outbox(outbox.clone())
+        .with_security_profile(SecurityProfile::Flexible)
+        .with_circuit_breaker(CircuitBreakerConfig {
+            failure_threshold: 3,
+            recovery_cooldown_secs: 60,
+        });
+
+    let now = Utc::now();
+    let snap = graph.snapshot(None, 32).await.unwrap();
+
+    let pre_verdict = ikshaka_core::TriageVerdict {
+        verdict_id: Uuid::now_v7(),
+        event_ids: vec![Uuid::now_v7()],
+        snapshot_id: None,
+        outcome: TriageOutcome::EscalateStage2,
+        confidence: 0.90,
+        model_id: "kev-4b".to_owned(),
+        calibrated: true,
+        prompt_sha256: "c".repeat(64),
+        rule_ids: vec!["pre-existing-stage2".to_owned()],
+        rationale: "pending stage2 escalation".to_owned(),
+        created_at: now,
+    };
+    let pre_entry = outbox.enqueue_escalation(pre_verdict).unwrap();
+
+    // Trip breaker cleanly with failure_threshold = 3.
+    for idx in 0..3_u8 {
+        let ev = make_event(
+            &format!("trip-host-{idx}"),
+            [10, 80, 0, 1 + idx],
+            [203, 0, 113, 1 + idx],
+            443,
+            Severity::Critical,
+            now + TimeDelta::milliseconds(i64::from(idx)),
+        );
+        let v = engine.classify(&snap, &[ev]).await.unwrap();
+        assert_eq!(v.outcome, TriageOutcome::HumanReviewBacklog);
+    }
+    assert!(engine.is_degraded());
+
+    // Spill 4 Medium non-floor events directly into redb while degraded (enqueue pre-order check too).
+    for idx in 0..4_u8 {
+        let ev = make_event(
+            &format!("spill-host-{idx}"),
+            [10, 81, 0, 10 + idx],
+            [198, 51, 100, 10 + idx],
+            8443 + u16::from(idx),
+            Severity::Medium,
+            now + TimeDelta::seconds(1 + i64::from(idx)),
+        );
+        let msg = BusMessage::new(BusPriority::P1, BusPayload::Event(Box::new(ev)));
+        outbox
+            .enqueue(OutboxKind::ControlSignal, OutboxPayload::BusMessage(msg))
+            .unwrap();
+    }
+    assert_eq!(outbox.active_count().unwrap(), 5);
+
+    // Server recovers for 2 items (`immediate_containment`, conf=0.95) and returns 503 on item #3!
+    *state.default_choice.lock().await = "immediate_containment".to_owned();
+    state.status_code.store(200, Ordering::SeqCst);
+    state.fail_after_n_ok.store(2, Ordering::SeqCst);
+
+    let partial_report = engine.drain_backlog_on_recovery().await.unwrap();
+    assert_eq!(partial_report.drained_count, 2);
+    assert!(partial_report.still_degraded);
+    assert!(
+        engine.is_degraded(),
+        "failure on recovered item #3 must trip breaker immediately even with failure_threshold=3"
+    );
+
+    // Recovered item #1 ran `record_success()` BEFORE `build_governed_verdict` -> saw `is_degraded() == false`!
+    let item1_incident = sqlite
+        .get_incident(partial_report.verdict_ids[0])
+        .unwrap()
+        .expect("persisted recovered item #1 incident");
+    let item1_verdict = item1_incident.verdict.expect("item #1 verdict");
+    assert_eq!(
+        item1_verdict.outcome,
+        TriageOutcome::ImmediateContainment,
+        "item #1 must see is_degraded() == false during recovery verdict governance; got rationale: {}",
+        item1_verdict.rationale
+    );
+
+    // Immediate probe must honor `recovery_cooldown_secs = 60` without touching `/v1/systemone`.
+    let calls_after_partial = state.calls.load(Ordering::SeqCst);
+    let immediate_probe = make_event(
+        "cooldown-probe-host",
+        [10, 82, 0, 1],
+        [203, 0, 113, 55],
+        443,
+        Severity::High,
+        now + TimeDelta::seconds(10),
+    );
+    let blocked_verdict = engine.classify(&snap, &[immediate_probe]).await.unwrap();
+    assert_eq!(blocked_verdict.outcome, TriageOutcome::HumanReviewBacklog);
+    assert_eq!(
+        state.calls.load(Ordering::SeqCst),
+        calls_after_partial,
+        "recovery_cooldown_secs must block immediate breaker bypass"
+    );
+
+    // Pre-existing Stage2Escalation remained Pending throughout drain and is cleanly aborted by KillSwitch!
+    let pre_state = outbox
+        .get(pre_entry.id)
+        .unwrap()
+        .expect("pre_entry still in outbox");
+    assert_eq!(pre_state.status, OutboxStatus::Pending);
+
+    let halt = HaltSignal {
+        signal_id: Uuid::now_v7(),
+        triggered_at: Utc::now(),
+        source: ikshaka_core::KillTriggerSource::CliCommand,
+        operator_id: Some("operator-alice".to_owned()),
+        reason: "emergency halt during partial recovery".to_owned(),
+    };
+    let abort_report = outbox.abort_pending_on_kill_switch(&halt).unwrap();
+    assert!(abort_report.active_in_flight.is_empty());
+    assert!(
+        abort_report
+            .aborted_pending
+            .iter()
+            .any(|e| e.id == pre_entry.id),
+        "pre_entry Stage2Escalation must be aborted by abort_pending_on_kill_switch"
+    );
+
+    srv_handle.abort();
 }

@@ -283,11 +283,14 @@ impl CoScorer {
             verify_no_residual_leaks(&framed)?;
         }
         let est_tokens = estimate_tokens(&framed) + estimate_tokens(&question);
-        self.client.profile().validate_request_capabilities(
-            System1Primitive::Choice,
-            4,
-            est_tokens,
-        )?;
+        self.client
+            .profile()
+            .validate_request_capabilities_with_danger_zone(
+                System1Primitive::Choice,
+                4,
+                est_tokens,
+                self.client.danger_zone(),
+            )?;
 
         let mut questions = Questions::new();
         questions.insert(
