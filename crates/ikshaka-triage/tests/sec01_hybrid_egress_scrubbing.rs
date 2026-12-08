@@ -1495,10 +1495,11 @@ async fn sec01_client_enforces_question_token_cap_response_limit_and_prob_valida
                         StatusCode::OK,
                         json!({
                             "model": "semif",
-                            "results": {
+                            "answers": {
                                 "triage_verdict": {
                                     "type": "choice",
                                     "choice": "benign",
+                                    "confidence": 0.50,
                                     "probabilities": { "benign": 0.30, "insufficient": 0.20 }
                                 }
                             },
@@ -1510,10 +1511,11 @@ async fn sec01_client_enforces_question_token_cap_response_limit_and_prob_valida
                         StatusCode::OK,
                         json!({
                             "model": "semif",
-                            "results": {
+                            "answers": {
                                 "triage_verdict": {
                                     "type": "choice",
                                     "choice": "unknown_label",
+                                    "confidence": 0.50,
                                     "probabilities": { "benign": 0.50, "insufficient": 0.50 }
                                 }
                             },
@@ -1525,10 +1527,11 @@ async fn sec01_client_enforces_question_token_cap_response_limit_and_prob_valida
                         StatusCode::OK,
                         json!({
                             "model": "semif",
-                            "results": {
+                            "answers": {
                                 "triage_verdict": {
                                     "type": "choice",
                                     "choice": "benign",
+                                    "confidence": 0.90,
                                     "probabilities": { "benign": 1.50, "insufficient": -0.50 }
                                 }
                             },
@@ -1592,22 +1595,32 @@ async fn sec01_client_enforces_question_token_cap_response_limit_and_prob_valida
 
     // 2. Response > 4 MiB MUST fail closed
     *mode.lock().expect("lock") = ServerFaultMode::Oversized;
-    assert!(matches!(
-        client.evaluate_raw_request(&small_req, 10, "").await,
-        Err(TriageError::Transport(_))
-    ));
+    match client.evaluate_raw_request(&small_req, 10, "").await {
+        Err(TriageError::Transport(msg)) => assert!(
+            msg.contains("exceed"),
+            "unexpected oversized transport message `{msg}`"
+        ),
+        other => panic!("expected oversized Transport error, got {other:?}"),
+    }
 
     // 3. Probability distribution not summing to ~1.0, missing choice key, or out-of-range fails closed
-    for bad_mode in [
-        ServerFaultMode::BadSum,
-        ServerFaultMode::MissingChoiceKey,
-        ServerFaultMode::OutOfRangeProb,
+    //    with the specific validation diagnostic (never masking serde schema errors).
+    for (bad_mode, expected_substr) in [
+        (ServerFaultMode::BadSum, "must be within 0.98..=1.02"),
+        (
+            ServerFaultMode::MissingChoiceKey,
+            "missing from probabilities",
+        ),
+        (ServerFaultMode::OutOfRangeProb, "out of 0.0..=1.0"),
     ] {
         *mode.lock().expect("lock") = bad_mode;
-        assert!(matches!(
-            client.evaluate_raw_request(&small_req, 10, "").await,
-            Err(TriageError::InvalidResponse(_))
-        ));
+        match client.evaluate_raw_request(&small_req, 10, "").await {
+            Err(TriageError::InvalidResponse(msg)) => assert!(
+                msg.contains(expected_substr),
+                "expected InvalidResponse containing `{expected_substr}`, got `{msg}`"
+            ),
+            other => panic!("expected InvalidResponse({expected_substr}), got {other:?}"),
+        }
     }
 
     srv.abort();
