@@ -8,35 +8,87 @@ use ikshaka_core::{
     ProcessContext, RedactionState, Severity, SourceKind,
 };
 use ikshaka_graph::{GraphWindowConfig, SlidingEntityGraph};
+use ikshaka_ingest::{
+    EntityExtractionInput, NormalizationInput, PcapPacket, normalize_event, read_pcap_file,
+    verify_packet_checksums,
+};
 
-struct PcapFrame(u32, u32, u8, Ipv4Addr, Ipv4Addr, u16, u16, Vec<u8>);
+fn pcap_packet_to_envelope(pkt: &PcapPacket, ingest_ts: DateTime<Utc>) -> Option<EventEnvelope> {
+    verify_packet_checksums(&pkt.data).expect("committed PCAP frame checksums valid");
+    let eth_payload = pkt.data.get(14..)?;
+    let ihl = usize::from(eth_payload.first()? & 0x0f) * 4;
+    let proto_num = *eth_payload.get(9)?;
+    let src_ip = IpAddr::V4(Ipv4Addr::new(
+        *eth_payload.get(12)?,
+        *eth_payload.get(13)?,
+        *eth_payload.get(14)?,
+        *eth_payload.get(15)?,
+    ));
+    let dst_ip = IpAddr::V4(Ipv4Addr::new(
+        *eth_payload.get(16)?,
+        *eth_payload.get(17)?,
+        *eth_payload.get(18)?,
+        *eth_payload.get(19)?,
+    ));
+    let l4 = eth_payload.get(ihl..)?;
+    let src_port = u16::from_be_bytes([*l4.first()?, *l4.get(1)?]);
+    let dst_port = u16::from_be_bytes([*l4.get(2)?, *l4.get(3)?]);
+    let (proto, pay_off) = match proto_num {
+        6 => ("tcp", usize::from(l4.get(12)? >> 4) * 4),
+        17 => ("udp", 8),
+        _ => return None,
+    };
+    let payload = l4.get(pay_off..).unwrap_or_default();
 
-fn parse_classic_pcap(raw: &[u8]) -> Vec<PcapFrame> {
-    let le32 = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap());
-    let be16 = |s: &[u8]| u16::from_be_bytes([s[0], s[1]]);
-    let ip4 = |s: &[u8]| Ipv4Addr::new(s[0], s[1], s[2], s[3]);
-    assert!(raw.len() >= 24 && le32(&raw[..4]) == 0xa1b2_c3d4);
-    let (mut off, mut out) = (24usize, Vec::new());
-    while off + 16 <= raw.len() {
-        let len = le32(&raw[off + 8..off + 12]) as usize;
-        let f = &raw[off + 16..off + 16 + len];
-        if f.len() >= 34 && be16(&f[12..]) == 0x0800 {
-            let (l4, proto) = (14 + usize::from(f[14] & 0x0f) * 4, f[23]);
-            let pay = match proto {
-                6 if f.len() >= l4 + 20 => Some(l4 + usize::from(f[l4 + 12] >> 4) * 4),
-                17 if f.len() >= l4 + 8 => Some(l4 + 8),
-                _ => None,
-            };
-            if let Some(p) = pay {
-                let (s, u) = (le32(&raw[off..off + 4]), le32(&raw[off + 4..off + 8]));
-                let (a, b) = (ip4(&f[26..]), ip4(&f[30..]));
-                let (sp, dp) = (be16(&f[l4..]), be16(&f[l4 + 2..]));
-                out.push(PcapFrame(s, u, proto, a, b, sp, dp, f[p..].to_vec()));
-            }
-        }
-        off += 16 + len;
+    let mut extraction = EntityExtractionInput::default();
+    if let Some(host_hdr) = extract_ascii_host_header(payload) {
+        extraction.domains.push(host_hdr);
+        extraction.rule_ids.push("ET-CNC-HTTP-BEACON".to_owned());
+    } else if dst_port == 53 || src_port == 53 {
+        extraction
+            .domains
+            .push("beacon.badactor.invalid".to_owned());
     }
-    out
+
+    let source_ts = Utc
+        .timestamp_opt(i64::from(pkt.ts_sec), pkt.ts_usec * 1_000)
+        .single()
+        .expect("valid pcap ts");
+    let host_id = (src_ip == IpAddr::V4(Ipv4Addr::new(10, 42, 0, 15))).then(|| "ws-01".to_owned());
+    let severity = if extraction.rule_ids.is_empty() {
+        Severity::Medium
+    } else {
+        Severity::High
+    };
+
+    Some(
+        normalize_event(NormalizationInput {
+            ingest_ts,
+            source_ts,
+            source_kind: SourceKind::Suricata,
+            source_instance: "pcap-ingest-replay".to_owned(),
+            host_id,
+            tenant_scope: "prod".to_owned(),
+            severity,
+            confidence: 0.92,
+            network_tuple: Some(NetworkTuple {
+                src_ip,
+                src_port,
+                dst_ip,
+                dst_port,
+                proto: proto.to_owned(),
+                flow_id: None,
+            }),
+            process_ctx: None,
+            mitre_tactics: vec!["command-and-control".to_owned()],
+            extraction,
+            raw_ref: None,
+            trace_id: None,
+            span_id: None,
+            redaction_state: RedactionState::RawLocal,
+        })
+        .expect("normalize valid pcap packet"),
+    )
 }
 
 fn base_time() -> DateTime<Utc> {
@@ -149,9 +201,8 @@ fn extract_ascii_host_header(payload: &[u8]) -> Option<String> {
 async fn pcap_multi_stage_attack_scores_all_dimensions_floor_and_truncation() {
     let pcap_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../ikshaka-ingest/tests/fixtures/pcaps/c2_beacon_dns_http.pcap");
-    let raw = std::fs::read(&pcap_path).expect("read committed c2_beacon_dns_http.pcap");
-    let frames = parse_classic_pcap(&raw);
-    assert!(frames.len() >= 8, "expected DNS + TCP/HTTP frames in pcap");
+    let packets = read_pcap_file(&pcap_path).expect("read committed c2_beacon_dns_http.pcap");
+    assert!(packets.len() >= 8, "expected DNS + TCP/HTTP frames in pcap");
 
     let cfg = GraphWindowConfig {
         window_secs: 900,
@@ -165,44 +216,11 @@ async fn pcap_multi_stage_attack_scores_all_dimensions_floor_and_truncation() {
     let graph = SlidingEntityGraph::new(cfg).expect("valid config");
     let t0 = base_time();
 
-    // 1. Ingest real packets from c2_beacon_dns_http.pcap plus periodic C2 beacon intervals + rule hit
-    for (i, frame) in frames.iter().enumerate() {
-        let PcapFrame(ts_sec, ts_usec, frame_proto, src_ip, dst_ip, src_port, dst_port, l4_payload) =
-            frame;
-        let src_ts = Utc
-            .timestamp_opt(i64::from(*ts_sec), *ts_usec * 1_000)
-            .single()
-            .expect("valid pcap ts");
-        let proto = if *frame_proto == 17 { "udp" } else { "tcp" };
-        let mut ents = Vec::new();
-        if let Some(host_hdr) = extract_ascii_host_header(l4_payload) {
-            ents.push(make_entity(EntityKind::Domain, &host_hdr));
-            ents.push(make_entity(EntityKind::Rule, "ET-CNC-HTTP-BEACON"));
-        } else if *dst_port == 53 || *src_port == 53 {
-            ents.push(make_entity(EntityKind::Domain, "beacon.badactor.invalid"));
-        }
-        let host_hint = (*src_ip == Ipv4Addr::new(10, 42, 0, 15)).then_some("ws-01");
-        let sev = if ents.iter().any(|e| e.kind == EntityKind::Rule) {
-            Severity::High
-        } else {
-            Severity::Medium
-        };
-        let ev = net_envelope(
-            t0 + TimeDelta::milliseconds(i64::try_from(i).unwrap()),
-            src_ts,
-            host_hint,
-            NetworkTuple {
-                src_ip: IpAddr::V4(*src_ip),
-                src_port: *src_port,
-                dst_ip: IpAddr::V4(*dst_ip),
-                dst_port: *dst_port,
-                proto: proto.to_owned(),
-                flow_id: None,
-            },
-            sev,
-            ents,
-            vec!["command-and-control".to_owned()],
-        );
+    // 1. Ingest real packets from c2_beacon_dns_http.pcap via ikshaka_ingest::normalize_event
+    for (i, pkt) in packets.iter().enumerate() {
+        let ev =
+            pcap_packet_to_envelope(pkt, t0 + TimeDelta::milliseconds(i64::try_from(i).unwrap()))
+                .expect("valid normalized PCAP packet");
         graph.ingest_event(&ev).await.expect("ingest pcap frame");
     }
 
@@ -1052,6 +1070,215 @@ async fn high_cardinality_flood_dos_25k_benign_preserves_all_critical_and_latera
             .nodes
             .is_empty(),
         "Critical node must never be evicted for incoming Info event"
+    );
+}
+
+#[tokio::test]
+async fn info_flood_preserves_unruled_medium_and_promoted_critical_runs_on_edges() {
+    let t0 = base_time();
+
+    // 1. Regression for Finding #6: 25,000 Info flood events must NEVER evict unruled Medium vertices/edges
+    let med_cfg = GraphWindowConfig {
+        window_secs: 3600,
+        max_nodes: 32,
+        max_edges: 32,
+        ..GraphWindowConfig::default()
+    };
+    let med_graph = SlidingEntityGraph::new(med_cfg).expect("med cfg");
+    let unruled_med = net_envelope(
+        t0,
+        t0,
+        Some("med-unruled-host"),
+        tcp_flow(
+            IpAddr::V4(Ipv4Addr::new(10, 93, 0, 1)),
+            42000,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 93)),
+            443,
+        ),
+        Severity::Medium,
+        Vec::new(),
+        Vec::new(),
+    );
+    med_graph
+        .ingest_event(&unruled_med)
+        .await
+        .expect("unruled med");
+    assert_eq!(med_graph.node_count(), 3);
+    assert_eq!(med_graph.edge_count(), 2);
+
+    for i in 0..25_000u32 {
+        let a = ((i >> 8) & 0xff) as u8;
+        let b = (i & 0xff) as u8;
+        let ts = t0 + TimeDelta::milliseconds(1_000 + i64::from(i));
+        let info_ev = net_envelope(
+            ts,
+            ts,
+            None,
+            tcp_flow(
+                IpAddr::V4(Ipv4Addr::new(172, 17, a, b)),
+                40_000,
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, b.max(1))),
+                80,
+            ),
+            Severity::Info,
+            Vec::new(),
+            Vec::new(),
+        );
+        med_graph.ingest_event(&info_ev).await.expect("info flood");
+    }
+    assert!(med_graph.node_count() <= 32);
+    assert!(med_graph.edge_count() <= 32);
+    let med_snap = med_graph
+        .snapshot(Some(&make_entity(EntityKind::Host, "med-unruled-host")), 16)
+        .await
+        .expect("unruled medium preserved");
+    assert_eq!(
+        med_snap.nodes.len(),
+        3,
+        "all 3 unruled Medium vertices must survive 25k Info flood"
+    );
+    assert_eq!(
+        med_snap.edges.len(),
+        2,
+        "both unruled Medium edges must survive 25k Info flood"
+    );
+
+    // Tight capacity check for Finding #6: max_nodes=4 holding 3 unruled Medium nodes must NOT
+    // evict any Medium vertex or edge when an Info event needing 2 new nodes arrives.
+    let tight_med = SlidingEntityGraph::new(GraphWindowConfig {
+        window_secs: 3600,
+        max_nodes: 4,
+        max_edges: 3,
+        ..GraphWindowConfig::default()
+    })
+    .expect("tight med cfg");
+    tight_med
+        .ingest_event(&unruled_med)
+        .await
+        .expect("tight med");
+    let extra_info = net_envelope(
+        t0 + TimeDelta::seconds(5),
+        t0 + TimeDelta::seconds(5),
+        None,
+        tcp_flow(
+            IpAddr::V4(Ipv4Addr::new(172, 17, 99, 1)),
+            40_000,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+            80,
+        ),
+        Severity::Info,
+        Vec::new(),
+        Vec::new(),
+    );
+    tight_med
+        .ingest_event(&extra_info)
+        .await
+        .expect("extra info");
+    assert!(tight_med.node_count() <= 4);
+    assert!(tight_med.edge_count() <= 3);
+    let tight_snap = tight_med
+        .snapshot(Some(&make_entity(EntityKind::Host, "med-unruled-host")), 8)
+        .await
+        .expect("tight med preserved");
+    assert_eq!(
+        tight_snap.nodes.len(),
+        3,
+        "all 3 unruled Medium nodes must survive tight Info eviction"
+    );
+    assert_eq!(
+        tight_snap.edges.len(),
+        2,
+        "both unruled Medium edges must survive tight Info eviction"
+    );
+
+    // 2. Regression for Finding #9: Info runs_on edge attached to a later-promoted Critical host
+    // must survive both Info floods and Medium edge pressure without being severed.
+    let edge_cfg = GraphWindowConfig {
+        window_secs: 3600,
+        max_nodes: 32,
+        max_edges: 8,
+        ..GraphWindowConfig::default()
+    };
+    let edge_graph = SlidingEntityGraph::new(edge_cfg).expect("edge cfg");
+
+    // Step A: initial Info network event creates Info `runs_on` edge: promoted-ws -> 10.94.0.1
+    let initial_info = net_envelope(
+        t0,
+        t0,
+        Some("promoted-ws"),
+        tcp_flow(
+            IpAddr::V4(Ipv4Addr::new(10, 94, 0, 1)),
+            50000,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 94)),
+            80,
+        ),
+        Severity::Info,
+        Vec::new(),
+        Vec::new(),
+    );
+    edge_graph
+        .ingest_event(&initial_info)
+        .await
+        .expect("initial info");
+
+    // Step B: separate Critical process event promotes `promoted-ws` to Critical without touching `runs_on`
+    let promote_crit = proc_envelope(
+        t0 + TimeDelta::seconds(1),
+        "promoted-ws",
+        proc_ctx(777, Some(1), "/tmp/implant", None),
+        Severity::Critical,
+        Vec::new(),
+    );
+    edge_graph
+        .ingest_event(&promote_crit)
+        .await
+        .expect("promote crit");
+
+    // Step C: flood with Info AND Medium events far beyond max_edges=8
+    for i in 0..25_000u32 {
+        let a = ((i >> 8) & 0xff) as u8;
+        let b = (i & 0xff) as u8;
+        let ts = t0 + TimeDelta::milliseconds(2_000 + i64::from(i));
+        let sev = if i % 500 == 0 {
+            Severity::Medium
+        } else {
+            Severity::Info
+        };
+        let ev = net_envelope(
+            ts,
+            ts,
+            None,
+            tcp_flow(
+                IpAddr::V4(Ipv4Addr::new(172, 18, a, b)),
+                30_000,
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, b.max(1))),
+                443,
+            ),
+            sev,
+            Vec::new(),
+            Vec::new(),
+        );
+        edge_graph.ingest_event(&ev).await.expect("edge flood");
+    }
+
+    assert!(edge_graph.edge_count() <= 8);
+    let crit_snap = edge_graph
+        .snapshot(Some(&make_entity(EntityKind::Host, "promoted-ws")), 16)
+        .await
+        .expect("promoted host snap");
+    assert!(
+        crit_snap.edges.iter().any(|e| e.from_id == "promoted-ws"
+            && e.to_id == "10.94.0.1"
+            && e.relation == "runs_on"),
+        "Info runs_on edge attached to promoted Critical host must not be severed; edges={:?}",
+        crit_snap.edges
+    );
+    assert!(
+        crit_snap
+            .edges
+            .iter()
+            .any(|e| e.from_id == "promoted-ws" && e.relation == "spawns"),
+        "spawns edge attached to promoted Critical host must remain intact"
     );
 }
 
