@@ -3,8 +3,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use ikshaka_core::{
-    ApprovalRequest, ApprovalScope, ApprovalTicket, ArtifactManifest, CoreError, EntityKind,
-    EntityRef, EventEnvelope, MediaKind, RedactionCounts, RedactionState,
+    ApprovalRequest, ApprovalScope, ApprovalTicket, ArtifactManifest, BlastRadiusTier, CoreError,
+    EntityKind, EntityRef, EventEnvelope, MediaKind, RedactionCounts, RedactionState,
+    validate_human_operator_id,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -182,7 +183,7 @@ fn is_internal_ipv4(v4: Ipv4Addr) -> bool {
         || (n & 0xffc0_0000) == 0x6440_0000
 }
 
-const SECRET_PREFIXES: &[&str] = &[
+pub(crate) const SECRET_PREFIXES: &[&str] = &[
     "sk-", "ghp_", "gho_", "ghs_", "glpat-", "AIza", "pypi-", "npm_", "AKIA", "ASIA", "xoxb-",
     "eyJ",
 ];
@@ -363,15 +364,27 @@ impl SecretScrubber {
                 .as_deref()
                 .is_some_and(|k| matches!(k, "user" | "username" | "uid_name" | "account"));
 
-            if is_pseudonym_token(tok) {
-                out.push_str(tok);
+            let esc_len = json_escape_prefix_len(bytes, start, tok.as_bytes());
+            let split_escape =
+                esc_len > 0 && (!is_user_path_seg || is_pseudonym_token(&tok[esc_len..]));
+            let (esc_prefix, eff_start, eff_tok) = if split_escape {
+                (&tok[..esc_len], start + esc_len, &tok[esc_len..])
+            } else {
+                ("", start, tok)
+            };
+
+            if is_pseudonym_token(eff_tok) {
+                out.push_str(esc_prefix);
+                out.push_str(eff_tok);
                 pending_key = None;
-                prev_path_seg = Some(tok.to_owned());
+                prev_path_seg = Some(eff_tok.to_owned());
                 continue;
             }
 
             // Explicit secret/auth/entropy/prefix scrub
-            if let Some(redacted) = self.maybe_redact_secret_token(tok, pending_key.as_deref()) {
+            if let Some(redacted) = self.maybe_redact_secret_token(eff_tok, pending_key.as_deref())
+            {
+                out.push_str(esc_prefix);
                 out.push_str(redacted);
                 counts.secrets_scrubbed += 1;
                 pending_key = None;
@@ -380,7 +393,10 @@ impl SecretScrubber {
             }
 
             // Catch embedded secret prefixes inside compound hyphen/underscore tokens
-            if let Some(scrubbed_compound) = scrub_embedded_secret_prefixes(tok, counts) {
+            if let Some(scrubbed_compound) =
+                scrub_embedded_secret_prefixes(input, eff_start, eff_tok, counts)
+            {
+                out.push_str(esc_prefix);
                 out.push_str(&scrubbed_compound);
                 pending_key = None;
                 prev_path_seg = None;
@@ -388,35 +404,38 @@ impl SecretScrubber {
             }
 
             // Usernames in path or user= context or registered known_users
-            if is_user_path_seg || is_user_key || self.known_users.contains(tok) {
-                let p = pseudo.pseudonymize(PseudonymKind::User, tok);
+            if is_user_path_seg || is_user_key || self.known_users.contains(eff_tok) {
+                let p = pseudo.pseudonymize(PseudonymKind::User, eff_tok);
+                out.push_str(esc_prefix);
                 out.push_str(&p);
                 counts.users_scrubbed += 1;
                 pending_key = None;
-                prev_path_seg = Some(tok.to_owned());
+                prev_path_seg = Some(eff_tok.to_owned());
                 continue;
             }
 
             // Internal hostnames
-            if self.is_internal_hostname(tok) {
-                let p = pseudo.pseudonymize(PseudonymKind::Host, tok);
+            if self.is_internal_hostname(eff_tok) {
+                let p = pseudo.pseudonymize(PseudonymKind::Host, eff_tok);
+                out.push_str(esc_prefix);
                 out.push_str(&p);
                 counts.hosts_pseudonymized += 1;
                 pending_key = None;
-                prev_path_seg = Some(tok.to_owned());
+                prev_path_seg = Some(eff_tok.to_owned());
                 continue;
             }
 
-            out.push_str(tok);
+            out.push_str(esc_prefix);
+            out.push_str(eff_tok);
             let lookahead_assign = input[idx..]
                 .trim_start_matches(['"', '\'', ' '])
                 .starts_with(['=', ':']);
             pending_key = if lookahead_assign {
-                Some(tok.to_ascii_lowercase())
+                Some(eff_tok.to_ascii_lowercase())
             } else {
                 None
             };
-            prev_path_seg = Some(tok.to_owned());
+            prev_path_seg = Some(eff_tok.to_owned());
         }
 
         out
@@ -501,14 +520,68 @@ fn is_pseudonym_token(tok: &str) -> bool {
             .is_some_and(|(_, hex)| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn scrub_embedded_secret_prefixes(tok: &str, counts: &mut RedactionCounts) -> Option<String> {
+fn count_preceding_backslashes(bytes: &[u8], idx: usize) -> usize {
+    let mut count = 0usize;
+    let mut i = idx;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        count += 1;
+        i -= 1;
+    }
+    count
+}
+
+pub(crate) fn is_json_escape_boundary(bytes: &[u8], pos: usize) -> bool {
+    if pos >= 2
+        && matches!(bytes[pos - 1], b'n' | b'r' | b't' | b'b' | b'f')
+        && !count_preceding_backslashes(bytes, pos - 1).is_multiple_of(2)
+    {
+        return true;
+    }
+    pos >= 6
+        && bytes[pos - 5] == b'u'
+        && bytes[pos - 4..pos].iter().all(|b| b.is_ascii_hexdigit())
+        && !count_preceding_backslashes(bytes, pos - 5).is_multiple_of(2)
+}
+
+/// Returns `true` when `pos` sits at a token start boundary in raw text or serialized JSON
+/// (`\n`, `\r`, `\t`, `\b`, `\f`, `\uXXXX` with an odd number of preceding backslashes).
+pub(crate) fn has_token_start_boundary(bytes: &[u8], pos: usize) -> bool {
+    pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric() || is_json_escape_boundary(bytes, pos)
+}
+
+fn json_escape_prefix_len(full_bytes: &[u8], tok_start: usize, tok_bytes: &[u8]) -> usize {
+    if tok_start == 0
+        || full_bytes[tok_start - 1] != b'\\'
+        || count_preceding_backslashes(full_bytes, tok_start).is_multiple_of(2)
+    {
+        return 0;
+    }
+    if tok_bytes.len() > 1 && matches!(tok_bytes[0], b'n' | b'r' | b't' | b'b' | b'f') {
+        return 1;
+    }
+    if tok_bytes.len() > 5
+        && tok_bytes[0] == b'u'
+        && tok_bytes[1..5].iter().all(|b| b.is_ascii_hexdigit())
+    {
+        return 5;
+    }
+    0
+}
+
+fn scrub_embedded_secret_prefixes(
+    full_input: &str,
+    tok_start: usize,
+    tok: &str,
+    counts: &mut RedactionCounts,
+) -> Option<String> {
+    let full_bytes = full_input.as_bytes();
     let bytes = tok.as_bytes();
     let mut out = String::new();
     let mut i = 0usize;
     let mut changed = false;
 
     while i < bytes.len() {
-        let boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let boundary_ok = has_token_start_boundary(full_bytes, tok_start + i);
         let mut matched_len = None;
         if boundary_ok {
             for prefix in SECRET_PREFIXES {
@@ -635,7 +708,7 @@ fn scrub_url_credentials(input: &str, counts: &mut RedactionCounts) -> String {
                     if b == b'@' {
                         at_pos = Some(scan);
                     } else if b.is_ascii_whitespace()
-                        || matches!(b, b'/' | b'?' | b'#' | b'"' | b'\'' | b'<' | b'>')
+                        || matches!(b, b'/' | b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b'\\')
                     {
                         break;
                     }
@@ -669,28 +742,26 @@ fn scrub_bearer_and_basic(input: &str, counts: &mut RedactionCounts) -> String {
             "Bearer ", "bearer ", "BEARER ", "Basic ", "basic ", "BASIC ",
         ]
         .into_iter()
-        .find(|kw| {
-            input[i..].starts_with(kw)
-                && (i == 0
-                    || bytes[i - 1].is_ascii_whitespace()
-                    || matches!(bytes[i - 1], b':' | b'"' | b'\'' | b'='))
-        });
+        .find(|kw| input[i..].starts_with(kw) && has_token_start_boundary(bytes, i));
 
         if let Some(kw) = matched {
-            let tok_start = i + kw.len();
+            let mut tok_start = i + kw.len();
+            while tok_start < bytes.len() && bytes[tok_start] == b' ' {
+                tok_start += 1;
+            }
             if tok_start < bytes.len() && !input[tok_start..].starts_with("[REDACTED:") {
                 let mut tok_end = tok_start;
                 while tok_end < bytes.len()
                     && !bytes[tok_end].is_ascii_whitespace()
                     && !matches!(
                         bytes[tok_end],
-                        b'"' | b'\'' | b',' | b';' | b')' | b'>' | b'&'
+                        b'"' | b'\'' | b',' | b';' | b')' | b'>' | b'&' | b'\\' | b'}' | b']'
                     )
                 {
                     tok_end += 1;
                 }
                 if tok_end > tok_start {
-                    out.push_str(kw);
+                    out.push_str(&input[i..tok_start]);
                     if kw.to_ascii_lowercase().starts_with("bearer") {
                         out.push_str("[REDACTED:BEARER_TOKEN]");
                     } else {
@@ -741,7 +812,7 @@ pub(crate) fn try_match_ip_at(input: &str, start: usize) -> Option<(usize, IpAdd
     let bytes = input.as_bytes();
     if start > 0 {
         let prev = bytes[start - 1];
-        if prev.is_ascii_alphanumeric() || prev == b'.' {
+        if prev == b'.' || !has_token_start_boundary(bytes, start) {
             return None;
         }
     }
@@ -1154,17 +1225,31 @@ impl HybridEgressGate {
                     reason: "per-artifact AllowOnce ApprovalTicket required for image egress"
                         .to_owned(),
                 })?;
+                validate_human_operator_id(&tick.operator_id)?;
                 if tick.scope != ApprovalScope::AllowOnce {
                     return Err(CoreError::PolicyViolation {
                         rule: "hybrid_egress.allow_once_required".to_owned(),
                         reason: "image egress requires AllowOnce ticket".to_owned(),
                     });
                 }
-                if req.artifact_sha256.as_ref() != Some(&manifest.artifact_id)
-                    && req.target != manifest.artifact_id.as_str()
-                {
+                let op_lower = req.operation_kind.to_ascii_lowercase();
+                if req.blast_radius == BlastRadiusTier::ReadOnly || !is_image_egress_op(&op_lower) {
+                    return Err(CoreError::PolicyViolation {
+                        rule: "hybrid_egress.invalid_operation".to_owned(),
+                        reason: format!(
+                            "image egress requires non-ReadOnly image egress operation, got `{}` ({:?})",
+                            req.operation_kind, req.blast_radius
+                        ),
+                    });
+                }
+                if req.artifact_sha256.as_ref() != Some(&manifest.artifact_id) {
                     return Err(CoreError::TicketMismatch {
                         reason: "approval request does not match artifact SHA-256".to_owned(),
+                    });
+                }
+                if tick.artifact_sha256.as_ref() != Some(&manifest.artifact_id) {
+                    return Err(CoreError::TicketMismatch {
+                        reason: "approval ticket does not match artifact SHA-256".to_owned(),
                     });
                 }
                 self.approval_gate.consume_ticket_sync(req, tick)
@@ -1183,6 +1268,14 @@ impl HybridEgressGate {
             }),
         }
     }
+}
+
+fn is_image_egress_op(op_lower: &str) -> bool {
+    matches!(
+        op_lower,
+        "egress.box_image" | "egress.hybrid_image" | "hybrid.egress_image" | "image.egress"
+    ) || op_lower.starts_with("egress.image")
+        || op_lower.starts_with("hybrid_egress.image")
 }
 
 fn push_ip_entity_if_missing(entities: &mut Vec<EntityRef>, tag: String) {

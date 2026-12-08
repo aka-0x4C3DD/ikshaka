@@ -23,7 +23,8 @@ use ikshaka_policy::{
     ProtectedAssets, PseudonymKind, RuntimePolicyAttestation, SecretScrubber,
     SecurityProfileEngine, SessionPseudonymizer, frame_untrusted_rss, frame_untrusted_telemetry,
     resolve_and_pin_socket_addr, shannon_entropy, strip_ansi_and_control, validate_connect_addrs,
-    validate_egress_ip, validate_egress_url, validate_redirect_hop, xml_escape,
+    validate_egress_ip, validate_egress_url, validate_redirect_hop, verify_no_residual_leaks,
+    xml_escape,
 };
 use tar::Archive;
 use url::Url;
@@ -2164,6 +2165,492 @@ async fn coordinated_dispatch_lease_single_claim_and_early_abort_prevent_allow_o
         coord
             .execute_containment(&rec_act, &intent4, &req4, Some(&t4))
             .await,
+        Err(CoreError::ApprovalDenied { .. })
+    ));
+}
+
+#[tokio::test]
+async fn wave_a_audit_remediations_egress_json_escapes_allowlist_and_protected_fqdn() {
+    let now = Utc::now();
+    let kill = Arc::new(AtomicKillSwitch::new());
+    let mut protected = ProtectedAssets::default();
+    protected.add_exact("dc01.corp.internal");
+    protected.add_exact("dc02.corp.internal.");
+    protected.add_host_pattern("db-*.corp.internal.");
+
+    // 1. ProtectedAssets strips trailing FQDN dot in add_exact, add_host_pattern, and is_protected.
+    assert!(protected.is_protected("dc01.corp.internal."));
+    assert!(protected.is_protected("DC01.CORP.INTERNAL."));
+    assert!(protected.is_protected("dc02.corp.internal"));
+    assert!(protected.is_protected("dc02.corp.internal."));
+    assert!(protected.is_protected("db-09.corp.internal"));
+    assert!(protected.is_protected("db-09.corp.internal."));
+    assert!(!protected.is_protected("."));
+
+    // 2. Underscore suppression/whitelist prefixes require AllowOnce human approval under Flexible.
+    let flex_engine = SecurityProfileEngine::new(SecurityProfile::Flexible, protected.clone());
+    for op in [
+        "watchlist_suppress",
+        "watchlist_suppress.ioc",
+        "watchlist_whitelist",
+        "alert_suppress",
+        "alert_whitelist",
+    ] {
+        let req = ApprovalRequest::new(
+            op,
+            serde_json::json!({"indicator": "198.51.100.7"}),
+            "198.51.100.7",
+            "sess-sup",
+            BlastRadiusTier::LowReversible,
+            "restore rule",
+            SecurityProfile::Flexible,
+            now,
+            now + TimeDelta::minutes(5),
+        )
+        .unwrap();
+        let ctx = ActionPolicyContext::from_approval_request(&req);
+        match flex_engine.evaluate(&ctx) {
+            PolicyDecision::RequireHumanApproval {
+                allow_always_allowed,
+                allowed_scopes,
+                ..
+            } => {
+                assert!(!allow_always_allowed);
+                assert_eq!(allowed_scopes, vec![ApprovalScope::AllowOnce]);
+            }
+            other => panic!("op `{op}` must require AllowOnce human approval, got {other:?}"),
+        }
+    }
+
+    // Protected trailing-dot FQDN blocks AllowScopedSession under Flexible too.
+    let flex_gate = Arc::new(PolicyApprovalGate::new(
+        SecurityProfile::Flexible,
+        protected,
+        kill.clone(),
+    ));
+    let dc_dot_req = ApprovalRequest::new(
+        "containment.isolate_host",
+        serde_json::json!({"host": "dc01.corp.internal."}),
+        "dc01.corp.internal.",
+        "sess-fqdn",
+        BlastRadiusTier::HighImpact,
+        "unisolate host",
+        SecurityProfile::Flexible,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .unwrap();
+    assert!(matches!(
+        flex_gate.issue_human_ticket(
+            &dc_dot_req,
+            ApprovalScope::AllowScopedSession { ttl_secs: 300 },
+            now + TimeDelta::minutes(5),
+            "operator-alice"
+        ),
+        Err(CoreError::PolicyViolation { .. })
+    ));
+
+    // 3. HybridEdgeCloud rejects empty allowlisted_domains fail-closed.
+    for empty_pol in [
+        EgressPolicyConfig::hybrid_operator(Vec::<String>::new()),
+        EgressPolicyConfig::hybrid_sandbox(Vec::<String>::new()),
+        EgressPolicyConfig::hybrid_operator([""]),
+    ] {
+        assert!(
+            matches!(
+                validate_egress_url("https://api.typesafe.ai/v1/systemone", &empty_pol),
+                Err(CoreError::PolicyViolation { ref rule, .. })
+                    if rule == "egress.allowlist_empty"
+            ),
+            "empty Hybrid allowlist must fail closed with egress.allowlist_empty"
+        );
+    }
+
+    // 4. HybridEgressGate::validate_hybrid_artifact_egress rejects autonomous ReadOnly,
+    // wrong operation_kind, None artifact_sha256, and cross-artifact ticket retargeting.
+    let gate = Arc::new(PolicyApprovalGate::new(
+        SecurityProfile::Balanced,
+        ProtectedAssets::default(),
+        kill,
+    ));
+    let hybrid = HybridEgressGate::new(gate.clone());
+    let art_a = ArtifactId::from_bytes(b"redacted-image-a");
+    let art_b = ArtifactId::from_bytes(b"redacted-image-b");
+    let manifest_a = ArtifactManifest {
+        artifact_id: art_a.clone(),
+        media_kind: MediaKind::Image,
+        mime_type: "image/png".to_owned(),
+        byte_len: 16,
+        created_at: now,
+        metadata: BTreeMap::new(),
+        keyframe_refs: vec![],
+        bounded_preview: None,
+    };
+
+    // 4a. Autonomous "policy:autonomous" ReadOnly ticket must fail closed with PolicyViolation!
+    let auto_ro_req = ApprovalRequest::new(
+        "vql.read",
+        serde_json::json!({"artifact_id": art_a.as_str()}),
+        art_a.as_str(),
+        "sess-auto-ro",
+        BlastRadiusTier::ReadOnly,
+        "none",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .unwrap();
+    let auto_ro_ticket = gate
+        .evaluate(&auto_ro_req)
+        .await
+        .unwrap()
+        .expect("vql.read grants autonomous ticket");
+    assert_eq!(auto_ro_ticket.operator_id, "policy:autonomous");
+    assert!(matches!(
+        hybrid.validate_hybrid_artifact_egress(
+            &manifest_a,
+            Some(&auto_ro_req),
+            Some(&auto_ro_ticket),
+            true
+        ),
+        Err(CoreError::PolicyViolation { .. })
+    ));
+
+    // 4b. Human ReadOnly ticket (even with egress.hybrid_image & matching artifact_sha256) fails closed!
+    let mut human_ro_req = ApprovalRequest::new(
+        "egress.hybrid_image",
+        serde_json::json!({"artifact_id": art_a.as_str()}),
+        art_a.as_str(),
+        "sess-human-ro",
+        BlastRadiusTier::ReadOnly,
+        "none",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .unwrap();
+    human_ro_req.artifact_sha256 = Some(art_a.clone());
+    let human_ro_ticket = gate
+        .issue_human_ticket(
+            &human_ro_req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .unwrap();
+    assert!(matches!(
+        hybrid.validate_hybrid_artifact_egress(
+            &manifest_a,
+            Some(&human_ro_req),
+            Some(&human_ro_ticket),
+            true
+        ),
+        Err(CoreError::PolicyViolation { .. })
+    ));
+
+    // 4c. Disallowed operation_kind (vql.read, watchlist.suppress, containment.block_ip, egress.http_post) fails closed!
+    for bad_op in [
+        "vql.read",
+        "watchlist.suppress",
+        "containment.block_ip",
+        "egress.http_post",
+    ] {
+        let mut bad_op_req = ApprovalRequest::new(
+            bad_op,
+            serde_json::json!({"artifact_id": art_a.as_str()}),
+            art_a.as_str(),
+            "sess-bad-op",
+            BlastRadiusTier::HighImpact,
+            "none",
+            SecurityProfile::Balanced,
+            now,
+            now + TimeDelta::minutes(5),
+        )
+        .unwrap();
+        bad_op_req.artifact_sha256 = Some(art_a.clone());
+        let bad_op_tick = gate
+            .issue_human_ticket(
+                &bad_op_req,
+                ApprovalScope::AllowOnce,
+                now + TimeDelta::minutes(5),
+                "operator-alice",
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                hybrid.validate_hybrid_artifact_egress(
+                    &manifest_a,
+                    Some(&bad_op_req),
+                    Some(&bad_op_tick),
+                    true
+                ),
+                Err(CoreError::PolicyViolation { .. })
+            ),
+            "operation_kind `{bad_op}` must fail closed"
+        );
+    }
+
+    // 4d. Missing artifact_sha256 (None) fails closed with TicketMismatch even if target == artifact_id!
+    let none_sha_req = ApprovalRequest::new(
+        "egress.hybrid_image",
+        serde_json::json!({"artifact_id": art_a.as_str()}),
+        art_a.as_str(),
+        "sess-none-sha",
+        BlastRadiusTier::HighImpact,
+        "none",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .unwrap();
+    let none_sha_tick = gate
+        .issue_human_ticket(
+            &none_sha_req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .unwrap();
+    assert!(matches!(
+        hybrid.validate_hybrid_artifact_egress(
+            &manifest_a,
+            Some(&none_sha_req),
+            Some(&none_sha_tick),
+            true
+        ),
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    // 4e. Cross-artifact ticket retargeting (ticket issued for art_b, passed with req_a/manifest_a) fails closed!
+    let mut req_a = ApprovalRequest::new(
+        "egress.hybrid_image",
+        serde_json::json!({"artifact_id": art_a.as_str()}),
+        art_a.as_str(),
+        "sess-cross",
+        BlastRadiusTier::HighImpact,
+        "none",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .unwrap();
+    req_a.artifact_sha256 = Some(art_a.clone());
+    let mut req_b = ApprovalRequest::new(
+        "egress.hybrid_image",
+        serde_json::json!({"artifact_id": art_a.as_str()}),
+        art_a.as_str(),
+        "sess-cross",
+        BlastRadiusTier::HighImpact,
+        "none",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .unwrap();
+    req_b.artifact_sha256 = Some(art_b);
+    let tick_b = gate
+        .issue_human_ticket(
+            &req_b,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .unwrap();
+    assert!(matches!(
+        hybrid.validate_hybrid_artifact_egress(&manifest_a, Some(&req_a), Some(&tick_b), true),
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    // 4f. All valid image egress operation kinds succeed with matching human AllowOnce ticket & artifact_sha256.
+    for valid_op in [
+        "egress.image",
+        "egress.image.box",
+        "egress.box_image",
+        "egress.hybrid_image",
+        "hybrid.egress_image",
+        "hybrid_egress.image",
+        "image.egress",
+    ] {
+        let mut ok_req = ApprovalRequest::new(
+            valid_op,
+            serde_json::json!({"artifact_id": art_a.as_str()}),
+            art_a.as_str(),
+            "sess-valid-img",
+            BlastRadiusTier::HighImpact,
+            "none",
+            SecurityProfile::Balanced,
+            now,
+            now + TimeDelta::minutes(5),
+        )
+        .unwrap();
+        ok_req.artifact_sha256 = Some(art_a.clone());
+        let ok_tick = gate
+            .issue_human_ticket(
+                &ok_req,
+                ApprovalScope::AllowOnce,
+                now + TimeDelta::minutes(5),
+                "operator-alice",
+            )
+            .unwrap();
+        assert_eq!(ok_tick.artifact_sha256.as_ref(), Some(&art_a));
+        let mut drifted_tick = ok_tick.clone();
+        drifted_tick.artifact_sha256 = None;
+        assert!(matches!(
+            hybrid.validate_hybrid_artifact_egress(
+                &manifest_a,
+                Some(&ok_req),
+                Some(&drifted_tick),
+                true
+            ),
+            Err(CoreError::TicketMismatch { .. })
+        ));
+        hybrid
+            .validate_hybrid_artifact_egress(&manifest_a, Some(&ok_req), Some(&ok_tick), true)
+            .unwrap_or_else(|e| panic!("valid image op `{valid_op}` failed: {e}"));
+    }
+
+    // 5. JSON-escape (\n, \t, \r, \b, \f, \uXXXX) boundary bypass in SecretScrubber,
+    // DiagnosticScrubber, and verify_no_residual_leaks.
+    let json_payloads = [
+        (r#"{"msg":"foo\n10.24.0.9"}"#, "10.24.0.9"),
+        (r#"{"msg":"foo\r172.16.42.8"}"#, "172.16.42.8"),
+        (r#"{"msg":"foo\u000a192.168.1.50"}"#, "192.168.1.50"),
+        (
+            r#"{"msg":"foo\nAKIAIOSFODNN7EXAMPLE"}"#,
+            "AKIAIOSFODNN7EXAMPLE",
+        ),
+        (r#"{"msg":"foo\nsk-live1234567890"}"#, "sk-live1234567890"),
+        (
+            r#"{"msg":"foo\bghp_1234567890abcdef"}"#,
+            "ghp_1234567890abcdef",
+        ),
+        (
+            r#"{"msg":"foo\fglpat-abcdefghijklmnop"}"#,
+            "glpat-abcdefghijklmnop",
+        ),
+        (
+            r#"{"msg":"foo\u0009AKIAIOSFODNN7EXAMPLE"}"#,
+            "AKIAIOSFODNN7EXAMPLE",
+        ),
+        (
+            r#"{"msg":"foo\tBearer tok_X9kP2mL8qR4vZ7wN"}"#,
+            "tok_X9kP2mL8qR4vZ7wN",
+        ),
+        (r#"{"msg":"foo\nBasic dXNlcjpwYXNz"}"#, "dXNlcjpwYXNz"),
+        (
+            r#"{"msg":"foo\u000aBearer tok_X9kP2mL8qR4vZ7wN"}"#,
+            "tok_X9kP2mL8qR4vZ7wN",
+        ),
+        (
+            r#"{"msg":"foo\npassword=MySecretPass99"}"#,
+            "MySecretPass99",
+        ),
+        (
+            r#"{"msg":"foo\ndb-01.corp.internal"}"#,
+            "db-01.corp.internal",
+        ),
+        (
+            r#"{"msg":"foo\\\nAKIAIOSFODNN7EXAMPLE"}"#,
+            "AKIAIOSFODNN7EXAMPLE",
+        ),
+    ];
+
+    let scrubber = SecretScrubber::default();
+    let mut diag_scrubber = DiagnosticScrubber::new().unwrap();
+    for (raw_json, forbidden) in json_payloads {
+        // Unscrubbed JSON-escaped secret/IP MUST be rejected by verify_no_residual_leaks
+        if forbidden != "MySecretPass99" && forbidden != "db-01.corp.internal" {
+            assert!(
+                verify_no_residual_leaks(raw_json).is_err(),
+                "verify_no_residual_leaks must reject raw JSON leak `{raw_json}`"
+            );
+        }
+
+        let mut pseudo = SessionPseudonymizer::from_salt(Zeroizing::new([0x55; 32]));
+        let (scrubbed, _) = scrubber.scrub_with_pseudonymizer(raw_json, &mut pseudo);
+        assert!(
+            !scrubbed.contains(forbidden),
+            "SecretScrubber leaked `{forbidden}` in `{scrubbed}` (from `{raw_json}`)"
+        );
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&scrubbed).is_ok(),
+            "scrubbed output must remain valid JSON: `{scrubbed}`"
+        );
+        verify_no_residual_leaks(&scrubbed)
+            .unwrap_or_else(|e| panic!("residual check failed on `{scrubbed}`: {e}"));
+
+        let (diag_clean, _) = diag_scrubber.scrub_text(raw_json);
+        assert!(
+            !diag_clean.contains(forbidden),
+            "DiagnosticScrubber leaked `{forbidden}` in `{diag_clean}`"
+        );
+        verify_no_residual_leaks(&diag_clean)
+            .unwrap_or_else(|e| panic!("diag residual check failed on `{diag_clean}`: {e}"));
+    }
+
+    // verify_no_residual_leaks catches unredacted Bearer/Basic and preserves non-leaks.
+    assert!(verify_no_residual_leaks("Authorization: Bearer raw_tok_999").is_err());
+    assert!(verify_no_residual_leaks("Authorization: Basic dXNlcjpwYXNz").is_err());
+    verify_no_residual_leaks("Authorization: Bearer [REDACTED:BEARER_TOKEN]").unwrap();
+    verify_no_residual_leaks("Authorization: Basic [REDACTED:BASIC_AUTH]").unwrap();
+    // IP sub-match guard stays intact (must NOT match 10.24.0.9 inside 1.10.24.0.9 or 210.24.0.9)
+    verify_no_residual_leaks("version=1.10.24.0.9 public=210.24.0.9").unwrap();
+    // Even backslash count (escaped backslash `\\` + literal `nAKIA...`) is NOT a JSON newline escape
+    verify_no_residual_leaks(r#"{"msg":"foo\\nAKIAIOSFODNN7EXAMPLE"}"#).unwrap();
+
+    // 6. consume_or_claim_actuator_dispatch: unconsumed artifact ticket with None artifact_sha256
+    // fails with TicketMismatch, while a HybridEgressGate-consumed ticket fails with ApprovalDenied.
+    let unconsumed_img_req = {
+        let mut r = ApprovalRequest::new(
+            "hybrid.egress_image",
+            serde_json::json!({"artifact_id": art_a.as_str()}),
+            art_a.as_str(),
+            "sess-claim-order",
+            BlastRadiusTier::HighImpact,
+            "none",
+            SecurityProfile::Balanced,
+            now,
+            now + TimeDelta::minutes(5),
+        )
+        .unwrap();
+        r.artifact_sha256 = Some(art_a.clone());
+        r
+    };
+    let unconsumed_img_tick = gate
+        .issue_human_ticket(
+            &unconsumed_img_req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .unwrap();
+    let synthetic_no_art_req = ApprovalRequest::new(
+        "hybrid.egress_image",
+        serde_json::json!({"artifact_id": art_a.as_str()}),
+        art_a.as_str(),
+        "sess-claim-order",
+        BlastRadiusTier::LowReversible,
+        "none",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .unwrap();
+    assert!(matches!(
+        gate.consume_or_claim_actuator_dispatch(&synthetic_no_art_req, &unconsumed_img_tick),
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    hybrid
+        .validate_hybrid_artifact_egress(
+            &manifest_a,
+            Some(&unconsumed_img_req),
+            Some(&unconsumed_img_tick),
+            true,
+        )
+        .expect("HybridEgressGate consumes AllowOnce ticket");
+    assert!(matches!(
+        gate.consume_or_claim_actuator_dispatch(&synthetic_no_art_req, &unconsumed_img_tick),
         Err(CoreError::ApprovalDenied { .. })
     ));
 }

@@ -103,10 +103,14 @@ pub struct ProtectedAssets {
     cidrs: Vec<IpCidr>,
 }
 
+fn normalize_asset_identifier(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
 impl ProtectedAssets {
     /// Registers an exact protected entity or host identifier (case-insensitive).
     pub fn add_exact(&mut self, identifier: impl Into<String>) {
-        let normalized = identifier.into().trim().to_ascii_lowercase();
+        let normalized = normalize_asset_identifier(&identifier.into());
         if !normalized.is_empty() {
             self.exact_ids.insert(normalized);
         }
@@ -114,7 +118,7 @@ impl ProtectedAssets {
 
     /// Registers a `*`-wildcard host/domain pattern (case-insensitive).
     pub fn add_host_pattern(&mut self, pattern: impl Into<String>) {
-        let normalized = pattern.into().trim().to_ascii_lowercase();
+        let normalized = normalize_asset_identifier(&pattern.into());
         if !normalized.is_empty() {
             self.host_patterns.push(normalized);
         }
@@ -128,7 +132,7 @@ impl ProtectedAssets {
 
     /// Returns `true` if `target` matches any protected identifier, glob pattern, or CIDR.
     pub fn is_protected(&self, target: &str) -> bool {
-        let norm = target.trim().to_ascii_lowercase();
+        let norm = normalize_asset_identifier(target);
         if norm.is_empty() {
             return false;
         }
@@ -363,6 +367,9 @@ impl ActionPolicyContext {
 
 fn is_external_egress_op(op_lower: &str) -> bool {
     op_lower.starts_with("egress.")
+        || op_lower.starts_with("hybrid.egress")
+        || op_lower.starts_with("hybrid_egress.")
+        || op_lower.starts_with("image.egress")
         || op_lower.starts_with("openui.open_url")
         || op_lower.contains("external_egress")
 }
@@ -372,6 +379,10 @@ fn is_suppression_op(op_lower: &str) -> bool {
         || op_lower.starts_with("watchlist.whitelist")
         || op_lower.starts_with("alert.suppress")
         || op_lower.starts_with("alert.whitelist")
+        || op_lower.starts_with("watchlist_suppress")
+        || op_lower.starts_with("watchlist_whitelist")
+        || op_lower.starts_with("alert_suppress")
+        || op_lower.starts_with("alert_whitelist")
 }
 
 fn is_extension_install_op(op_lower: &str) -> bool {
