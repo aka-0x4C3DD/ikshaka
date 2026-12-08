@@ -13,8 +13,29 @@ pub const SEMIF_MAX_CHOICE_OPTIONS_CAP: usize = 16;
 pub const KEV_SMALL_MAX_TOKENS_CAP: usize = 6_000;
 pub const KEV_27B_MAX_TOKENS_CAP: usize = 48_000;
 pub const CLOUD_JEV_MAX_TOKENS_CAP: usize = 48_000;
+pub const CLOUD_JEV_LONG_CONTEXT_MAX_TOKENS_CAP: usize = 262_000;
 pub const KEV_MAX_CHOICE_OPTIONS_CAP: usize = 255;
+pub const SYSTEM1_MAX_SCORE_LEVELS_CAP: usize = 10;
 pub const CUSTOM_MAX_TOKENS_CAP: usize = 65_536;
+
+const INTERNAL_LAN_HOST_SUFFIXES: &[&str] = &[
+    ".internal",
+    ".local",
+    ".corp",
+    ".lan",
+    ".home",
+    ".intranet",
+    ".localdomain",
+    ".private",
+];
+
+/// Opt-in TypeSafe `TypeSafe-Danger-Zone-*` flags gating `CloudJev` 262k context and
+/// policy-approved `Box` image payloads. Both default strictly to `false`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct System1DangerZone {
+    pub danger_zone_long_context: bool,
+    pub danger_zone_images: bool,
+}
 
 /// Non-autoregressive System-1 inference primitives supported across BYO endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -251,6 +272,14 @@ impl System1EndpointProfile {
 
     /// Validates endpoint profile invariants, topology egress boundaries, and ceiling caps.
     pub fn validate(&self) -> Result<(), TriageError> {
+        self.validate_with_danger_zone(System1DangerZone::default())
+    }
+
+    /// Validates endpoint profile invariants with explicit TypeSafe danger-zone opt-ins.
+    pub fn validate_with_danger_zone(
+        &self,
+        danger_zone: System1DangerZone,
+    ) -> Result<(), TriageError> {
         if self.name.trim().is_empty() {
             return Err(TriageError::Validation {
                 field: "name".to_owned(),
@@ -277,54 +306,23 @@ impl System1EndpointProfile {
                 reason: "must be a finite positive float".to_owned(),
             });
         }
+        if danger_zone.danger_zone_long_context && self.kind != System1EndpointKind::CloudJev {
+            return Err(TriageError::PolicyViolation {
+                rule: "triage.danger_zone_long_context_cloud_jev_only".to_owned(),
+                reason: "danger_zone_long_context is only permitted on CloudJev endpoints"
+                    .to_owned(),
+            });
+        }
+        if danger_zone.danger_zone_images
+            && !self.supported_primitives.contains(&System1Primitive::Box)
+        {
+            return Err(TriageError::UnsupportedPrimitive {
+                primitive: System1Primitive::Box.as_str().to_owned(),
+                endpoint_kind: self.kind.as_str().to_owned(),
+            });
+        }
 
-        let (token_cap, option_cap) = match self.kind {
-            System1EndpointKind::SemIfOpenJev => {
-                for prim in &self.supported_primitives {
-                    if matches!(prim, System1Primitive::Score | System1Primitive::Box) {
-                        return Err(TriageError::UnsupportedPrimitive {
-                            primitive: prim.as_str().to_owned(),
-                            endpoint_kind: self.kind.as_str().to_owned(),
-                        });
-                    }
-                }
-                (SEMIF_MAX_TOKENS_CAP, SEMIF_MAX_CHOICE_OPTIONS_CAP)
-            }
-            System1EndpointKind::KevSmall => {
-                if self.supported_primitives.contains(&System1Primitive::Box) {
-                    return Err(TriageError::UnsupportedPrimitive {
-                        primitive: System1Primitive::Box.as_str().to_owned(),
-                        endpoint_kind: self.kind.as_str().to_owned(),
-                    });
-                }
-                (KEV_SMALL_MAX_TOKENS_CAP, KEV_MAX_CHOICE_OPTIONS_CAP)
-            }
-            System1EndpointKind::Kev27B => {
-                if self.supported_primitives.contains(&System1Primitive::Box) {
-                    return Err(TriageError::UnsupportedPrimitive {
-                        primitive: System1Primitive::Box.as_str().to_owned(),
-                        endpoint_kind: self.kind.as_str().to_owned(),
-                    });
-                }
-                (KEV_27B_MAX_TOKENS_CAP, KEV_MAX_CHOICE_OPTIONS_CAP)
-            }
-            System1EndpointKind::CloudJev => {
-                if self.topology != DeploymentTopology::HybridEdgeCloud {
-                    return Err(TriageError::PolicyViolation {
-                        rule: "triage.cloud_jev_topology".to_owned(),
-                        reason: "CloudJev requires HybridEdgeCloud topology".to_owned(),
-                    });
-                }
-                if !self.requires_pii_scrubbing {
-                    return Err(TriageError::PolicyViolation {
-                        rule: "triage.cloud_jev_pii_scrub_required".to_owned(),
-                        reason: "CloudJev requires mandatory PII scrubbing".to_owned(),
-                    });
-                }
-                (CLOUD_JEV_MAX_TOKENS_CAP, KEV_MAX_CHOICE_OPTIONS_CAP)
-            }
-            System1EndpointKind::Custom => (CUSTOM_MAX_TOKENS_CAP, KEV_MAX_CHOICE_OPTIONS_CAP),
-        };
+        let (token_cap, option_cap) = self.endpoint_ceilings(danger_zone)?;
 
         if self.max_tokens == 0 || self.max_tokens > token_cap {
             return Err(TriageError::TokenBudgetExceeded {
@@ -342,6 +340,64 @@ impl System1EndpointProfile {
         }
 
         self.validate_transport()
+    }
+
+    fn endpoint_ceilings(
+        &self,
+        danger_zone: System1DangerZone,
+    ) -> Result<(usize, usize), TriageError> {
+        match self.kind {
+            System1EndpointKind::SemIfOpenJev => {
+                for prim in &self.supported_primitives {
+                    if matches!(prim, System1Primitive::Score | System1Primitive::Box) {
+                        return Err(TriageError::UnsupportedPrimitive {
+                            primitive: prim.as_str().to_owned(),
+                            endpoint_kind: self.kind.as_str().to_owned(),
+                        });
+                    }
+                }
+                Ok((SEMIF_MAX_TOKENS_CAP, SEMIF_MAX_CHOICE_OPTIONS_CAP))
+            }
+            System1EndpointKind::KevSmall => {
+                if self.supported_primitives.contains(&System1Primitive::Box) {
+                    return Err(TriageError::UnsupportedPrimitive {
+                        primitive: System1Primitive::Box.as_str().to_owned(),
+                        endpoint_kind: self.kind.as_str().to_owned(),
+                    });
+                }
+                Ok((KEV_SMALL_MAX_TOKENS_CAP, KEV_MAX_CHOICE_OPTIONS_CAP))
+            }
+            System1EndpointKind::Kev27B => {
+                if self.supported_primitives.contains(&System1Primitive::Box) {
+                    return Err(TriageError::UnsupportedPrimitive {
+                        primitive: System1Primitive::Box.as_str().to_owned(),
+                        endpoint_kind: self.kind.as_str().to_owned(),
+                    });
+                }
+                Ok((KEV_27B_MAX_TOKENS_CAP, KEV_MAX_CHOICE_OPTIONS_CAP))
+            }
+            System1EndpointKind::CloudJev => {
+                if self.topology != DeploymentTopology::HybridEdgeCloud {
+                    return Err(TriageError::PolicyViolation {
+                        rule: "triage.cloud_jev_topology".to_owned(),
+                        reason: "CloudJev requires HybridEdgeCloud topology".to_owned(),
+                    });
+                }
+                if !self.requires_pii_scrubbing {
+                    return Err(TriageError::PolicyViolation {
+                        rule: "triage.cloud_jev_pii_scrub_required".to_owned(),
+                        reason: "CloudJev requires mandatory PII scrubbing".to_owned(),
+                    });
+                }
+                let cap = if danger_zone.danger_zone_long_context {
+                    CLOUD_JEV_LONG_CONTEXT_MAX_TOKENS_CAP
+                } else {
+                    CLOUD_JEV_MAX_TOKENS_CAP
+                };
+                Ok((cap, KEV_MAX_CHOICE_OPTIONS_CAP))
+            }
+            System1EndpointKind::Custom => Ok((CUSTOM_MAX_TOKENS_CAP, KEV_MAX_CHOICE_OPTIONS_CAP)),
+        }
     }
 
     fn validate_transport(&self) -> Result<(), TriageError> {
@@ -378,30 +434,27 @@ impl System1EndpointProfile {
                         reason: "credentials must not be embedded in endpoint URL".to_owned(),
                     });
                 }
-                let host = parsed
-                    .host_str()
-                    .ok_or_else(|| TriageError::Validation {
-                        field: "transport.http_url".to_owned(),
-                        reason: "URL missing host".to_owned(),
-                    })?
-                    .trim()
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .trim_end_matches('.')
-                    .to_ascii_lowercase();
+                let raw_host = parsed.host_str().ok_or_else(|| TriageError::Validation {
+                    field: "transport.http_url".to_owned(),
+                    reason: "URL missing host".to_owned(),
+                })?;
+                let host = normalize_host(raw_host);
 
                 if matches!(
                     host.as_str(),
                     "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
-                ) {
+                ) || host.ends_with(".localhost")
+                {
                     return Err(TriageError::PolicyViolation {
                         rule: "triage.ssrf_metadata_blocked".to_owned(),
-                        reason: format!("metadata host `{host}` is blocked"),
+                        reason: format!("metadata/local alias host `{host}` is blocked"),
                     });
                 }
-                if let Ok(ip) = host.parse::<IpAddr>()
-                    && !ip.is_loopback()
-                    && is_imds_or_unspecified(ip)
+
+                let is_loopback = is_loopback_url(&parsed);
+                if !is_loopback
+                    && let Ok(ip) = host.parse::<IpAddr>()
+                    && is_blocked_ssrf_ip(ip)
                 {
                     return Err(TriageError::PolicyViolation {
                         rule: "triage.ssrf_blocked_ip".to_owned(),
@@ -409,48 +462,41 @@ impl System1EndpointProfile {
                     });
                 }
 
-                let is_loopback = is_loopback_url(&parsed);
                 if self.kind == System1EndpointKind::CloudJev && parsed.scheme() != "https" {
                     return Err(TriageError::PolicyViolation {
                         rule: "triage.cloud_https_required".to_owned(),
                         reason: "CloudJev requires HTTPS".to_owned(),
                     });
                 }
+                if !is_loopback && parsed.scheme() != "https" {
+                    return Err(TriageError::PolicyViolation {
+                        rule: "triage.https_required".to_owned(),
+                        reason: "plaintext http:// is forbidden for non-loopback endpoints"
+                            .to_owned(),
+                    });
+                }
 
                 match self.topology {
                     DeploymentTopology::OnPremAirGapped => {
                         if !is_loopback {
-                            let allowed = self.allowlisted_hosts.iter().any(|allowed| {
-                                let a = allowed.trim().to_ascii_lowercase();
-                                !a.is_empty()
-                                    && (host == a
-                                        || (host.len() > a.len()
-                                            && host.ends_with(&a)
-                                            && host.as_bytes()[host.len() - a.len() - 1] == b'.'))
-                            });
-                            if !allowed {
-                                return Err(TriageError::PolicyViolation {
-                                    rule: "triage.airgap_egress_denied".to_owned(),
-                                    reason: format!(
-                                        "non-loopback host `{host}` is not in OnPremAirGapped LAN allowlist"
-                                    ),
-                                });
-                            }
+                            validate_airgap_destination(&host, &self.allowlisted_hosts)?;
                         }
                     }
                     DeploymentTopology::HybridEdgeCloud => {
                         if !is_loopback {
-                            if parsed.scheme() != "https" {
-                                return Err(TriageError::PolicyViolation {
-                                    rule: "triage.hybrid_https_required".to_owned(),
-                                    reason: "non-loopback Hybrid endpoint requires HTTPS"
-                                        .to_owned(),
-                                });
-                            }
                             if !self.requires_pii_scrubbing {
                                 return Err(TriageError::PolicyViolation {
                                     rule: "triage.hybrid_pii_scrub_required".to_owned(),
                                     reason: "non-loopback Hybrid endpoint requires PII scrubbing"
+                                        .to_owned(),
+                                });
+                            }
+                            if self.kind == System1EndpointKind::CloudJev
+                                && self.allowlisted_hosts.is_empty()
+                            {
+                                return Err(TriageError::PolicyViolation {
+                                    rule: "triage.cloud_allowlist_required".to_owned(),
+                                    reason: "CloudJev requires non-empty allowlisted_hosts"
                                         .to_owned(),
                                 });
                             }
@@ -472,25 +518,64 @@ impl System1EndpointProfile {
         option_count: usize,
         estimated_tokens: usize,
     ) -> Result<(), TriageError> {
+        self.validate_request_capabilities_with_danger_zone(
+            primitive,
+            option_count,
+            estimated_tokens,
+            System1DangerZone::default(),
+        )
+    }
+
+    /// Guards primitive support, danger-zone opt-ins, option/rubric limits, and token budget
+    /// prior to wire dispatch.
+    pub fn validate_request_capabilities_with_danger_zone(
+        &self,
+        primitive: System1Primitive,
+        option_count: usize,
+        estimated_tokens: usize,
+        danger_zone: System1DangerZone,
+    ) -> Result<(), TriageError> {
         if !self.supported_primitives.contains(&primitive) {
             return Err(TriageError::UnsupportedPrimitive {
                 primitive: primitive.as_str().to_owned(),
                 endpoint_kind: self.kind.as_str().to_owned(),
             });
         }
+        if primitive == System1Primitive::Box && !danger_zone.danger_zone_images {
+            return Err(TriageError::PolicyViolation {
+                rule: "triage.danger_zone_images_required".to_owned(),
+                reason:
+                    "Box image primitive requires danger_zone_images=true and AllowOnce approval"
+                        .to_owned(),
+            });
+        }
+        let (ceiling_cap, option_cap) = self.endpoint_ceilings(danger_zone)?;
+        let effective_option_cap = self.max_choice_options.min(option_cap);
         if primitive == System1Primitive::Choice
-            && !(2..=self.max_choice_options).contains(&option_count)
+            && !(2..=effective_option_cap).contains(&option_count)
         {
             return Err(TriageError::ChoiceOptionLimitExceeded {
                 option_count,
-                max_options: self.max_choice_options,
+                max_options: effective_option_cap,
                 endpoint_kind: self.kind.as_str().to_owned(),
             });
         }
-        if estimated_tokens > self.max_tokens {
+        if primitive == System1Primitive::Score
+            && !(2..=SYSTEM1_MAX_SCORE_LEVELS_CAP).contains(&option_count)
+        {
+            return Err(TriageError::Validation {
+                field: "score_criteria".to_owned(),
+                reason: format!(
+                    "score rubric level count {option_count} must be within 2..={SYSTEM1_MAX_SCORE_LEVELS_CAP} for endpoint `{}`",
+                    self.kind.as_str()
+                ),
+            });
+        }
+        let effective_token_cap = self.max_tokens.min(ceiling_cap);
+        if estimated_tokens > effective_token_cap {
             return Err(TriageError::TokenBudgetExceeded {
                 estimated_tokens,
-                limit: self.max_tokens,
+                limit: effective_token_cap,
                 endpoint_kind: self.kind.as_str().to_owned(),
             });
         }
@@ -513,6 +598,92 @@ impl System1EndpointProfile {
     }
 }
 
+fn normalize_host(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn validate_airgap_destination(
+    host: &str,
+    allowlisted_hosts: &[String],
+) -> Result<(), TriageError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !is_rfc1918_or_ula(ip) {
+            return Err(TriageError::PolicyViolation {
+                rule: "triage.airgap_cloud_ip_denied".to_owned(),
+                reason: format!("OnPremAirGapped forbids non-RFC1918/non-ULA destination `{ip}`"),
+            });
+        }
+    } else if !is_internal_lan_hostname(host) {
+        return Err(TriageError::PolicyViolation {
+            rule: "triage.airgap_cloud_domain_denied".to_owned(),
+            reason: format!("OnPremAirGapped forbids external/cloud domain `{host}`"),
+        });
+    }
+
+    if !host_matches_allowlist(host, allowlisted_hosts) {
+        return Err(TriageError::PolicyViolation {
+            rule: "triage.airgap_egress_denied".to_owned(),
+            reason: format!("non-loopback host `{host}` is not in OnPremAirGapped LAN allowlist"),
+        });
+    }
+    Ok(())
+}
+
+fn host_matches_allowlist(host: &str, allowlisted_hosts: &[String]) -> bool {
+    let parsed_host_ip = host.parse::<IpAddr>().ok();
+    allowlisted_hosts.iter().any(|allowed| {
+        let a = normalize_host(allowed);
+        if a.is_empty() {
+            return false;
+        }
+        if let (Some(h_ip), Ok(a_ip)) = (parsed_host_ip, a.parse::<IpAddr>()) {
+            return normalize_ip(h_ip) == normalize_ip(a_ip);
+        }
+        host == a
+            || (host.len() > a.len()
+                && host.ends_with(&a)
+                && host.as_bytes()[host.len() - a.len() - 1] == b'.')
+    })
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
+fn is_rfc1918_or_ula(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => {
+            let n = u32::from(v4);
+            (n >> 24) == 10 || (n & 0xfff0_0000) == 0xac10_0000 || (n >> 16) == 0xc0a8
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            // fc00::/7 ULA excluding AWS IMDSv6 fd00:ec2::254
+            (segs[0] & 0xfe00) == 0xfc00 && segs != [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+        }
+    }
+}
+
+fn is_internal_lan_hostname(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    !host.contains('.')
+        || INTERNAL_LAN_HOST_SUFFIXES
+            .iter()
+            .any(|suffix| host.len() > suffix.len() && host.ends_with(suffix))
+}
+
 fn is_loopback_url(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
@@ -522,18 +693,36 @@ fn is_loopback_url(url: &Url) -> bool {
     }
 }
 
-fn is_imds_or_unspecified(ip: IpAddr) -> bool {
+fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            let n = u32::from(v4);
-            (n >> 24) == 0 || (n >> 16) == 0xa9fe || (n >> 28) == 0xe || (n >> 28) == 0xf
-        }
+        IpAddr::V4(v4) => is_blocked_ssrf_ipv4(v4),
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_imds_or_unspecified(IpAddr::V4(mapped));
+                return v4_is_loopback_or_blocked(mapped);
             }
             let segs = v6.segments();
-            v6.is_unspecified() || (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xff00) == 0xff00
+            v6.is_unspecified()
+                || segs[..6] == [0; 6]
+                || segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfec0
+                || (segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]
+                    || segs[..3] == [0x0064, 0xff9b, 0x0001])
+                || (segs[0] & 0xff00) == 0xff00
         }
     }
+}
+
+fn v4_is_loopback_or_blocked(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_loopback() || is_blocked_ssrf_ipv4(v4)
+}
+
+fn is_blocked_ssrf_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let n = u32::from(v4);
+    (n >> 24) == 0
+        || (n >> 16) == 0xa9fe
+        || (n & 0xffc0_0000) == 0x6440_0000
+        || (n >> 8) == 0x00c0_0000
+        || (n >> 28) == 0xe
+        || (n >> 28) == 0xf
 }
