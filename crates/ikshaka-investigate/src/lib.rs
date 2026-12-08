@@ -4,14 +4,30 @@
 //! capability gateway, and SSRF-validated outbound HTTP research proxy.
 
 pub mod error;
+pub mod firewall;
+pub mod mcp;
+pub mod pool;
+pub mod proxy;
+pub mod transport;
 
 use agent_client_protocol::{
     schema::ProtocolVersion as AcpProtocolVersion, v1::schema::InitializeRequest,
 };
 pub use error::InvestigateError;
+pub use firewall::{HostFirewallConfig, HostFirewallContainmentActuator};
 use ikshaka_core::AgentTransportMode;
+pub use mcp::{
+    IkshakaMcpServer, IkshakaMcpServerBuilder, IkshakaMcpState, ScopedSessionCredential,
+};
+pub use pool::{ClaimedEscalation, EscalationPriority, Stage2InvestigatorPool};
+pub use proxy::{AuditedHttpFetch, DnsLookupFn, ProxyServerHandle, SandboxEgressProxy};
 use rmcp::model::ProtocolVersion as McpProtocolVersion;
 use serde::{Deserialize, Serialize};
+pub use transport::{
+    AcpPersistentSession, AcpSessionConfig, ContainerAgentTransport, LocalSandboxAgentTransport,
+    RemoteAcpAgentTransport, RemoteAcpBackend, RemoteGatewayAttestation, RemoteMtlsAcpConfig,
+    RemoteMtlsAcpServerConfig, RemoteSshAcpConfig,
+};
 
 /// Hard upper cap on concurrent Stage 2 investigation sessions (`threat-model.md` §6.3).
 pub const MAX_CONCURRENT_STAGE2_SESSIONS: usize = 8;
