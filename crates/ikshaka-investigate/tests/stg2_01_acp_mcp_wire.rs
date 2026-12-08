@@ -1751,6 +1751,8 @@ fn main() {
 
     let mut list_only = false;
     let mut exact = false;
+    let mut ignored_only = false;
+    let mut include_ignored = false;
     let mut filters = Vec::new();
     let mut skip = HashSet::new();
     let mut args = std::env::args().skip(1);
@@ -1758,6 +1760,8 @@ fn main() {
         match arg.as_str() {
             "--list" => list_only = true,
             "--exact" => exact = true,
+            "--ignored" => ignored_only = true,
+            "--include-ignored" => include_ignored = true,
             "--nocapture" | "--show-output" => {}
             "--format" | "--color" | "-Z" => {
                 let _ = args.next();
@@ -1767,15 +1771,25 @@ fn main() {
                     skip.insert(val);
                 }
             }
+            s if s.starts_with("--skip=") => {
+                if let Some(val) = s.strip_prefix("--skip=") {
+                    skip.insert(val.to_owned());
+                }
+            }
             s if s.starts_with("--") => {}
             other => filters.push(other.to_owned()),
         }
     }
 
-    let selected: Vec<TestCase> = tests()
-        .into_iter()
-        .filter(|t| should_run(t.name, &filters, &skip, exact))
-        .collect();
+    let selected: Vec<TestCase> = if ignored_only {
+        Vec::new()
+    } else {
+        let _ = include_ignored;
+        tests()
+            .into_iter()
+            .filter(|t| should_run(t.name, &filters, &skip, exact))
+            .collect()
+    };
 
     if list_only {
         for test in &selected {
