@@ -1,0 +1,24 @@
+[package]
+name = "ikshaka-graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+tier-privileged = []
+tier-live-byo = []
+
+[dependencies]
+chrono.workspace = true
+ikshaka-core = { path = "../ikshaka-core", version = "0.1.0" }
+petgraph.workspace = true
+serde.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true
