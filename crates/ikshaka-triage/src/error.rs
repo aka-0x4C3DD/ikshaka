@@ -27,7 +27,7 @@ pub enum TriageError {
 
     /// `choice` question option count fell below 2 or exceeded the endpoint option limit.
     #[error(
-        "choice option count {option_count} exceeds limit {max_options} for endpoint `{endpoint_kind}`"
+        "choice option count {option_count} is outside allowed bounds (2..={max_options}) for endpoint `{endpoint_kind}`"
     )]
     ChoiceOptionLimitExceeded {
         option_count: usize,
@@ -57,11 +57,43 @@ pub enum TriageError {
 
     /// Propagated error from `ikshaka-core`, `ikshaka-bus`, `ikshaka-policy`, `ikshaka-storage`, or `ikshaka-graph`.
     #[error(transparent)]
-    Core(#[from] CoreError),
+    Core(CoreError),
 
     /// Local filesystem or socket I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+const MAX_REMOTE_ERROR_BODY_BYTES: usize = 4_096;
+
+impl TriageError {
+    /// Constructs a `RemoteStatus` error with the response body bounded to a valid UTF-8 prefix.
+    pub(crate) fn remote_status_capped(status: u16, body: &str) -> Self {
+        let truncated = if body.len() <= MAX_REMOTE_ERROR_BODY_BYTES {
+            body.to_owned()
+        } else {
+            let mut end = MAX_REMOTE_ERROR_BODY_BYTES;
+            while end > 0 && !body.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...[truncated]", &body[..end])
+        };
+        Self::RemoteStatus {
+            status,
+            body: truncated,
+        }
+    }
+}
+
+impl From<CoreError> for TriageError {
+    fn from(err: CoreError) -> Self {
+        match err {
+            CoreError::PolicyViolation { rule, reason } => Self::PolicyViolation { rule, reason },
+            CoreError::Validation { field, reason } => Self::Validation { field, reason },
+            CoreError::Transport(msg) => Self::Transport(msg),
+            other => Self::Core(other),
+        }
+    }
 }
 
 impl From<systemone_core::Error> for TriageError {
