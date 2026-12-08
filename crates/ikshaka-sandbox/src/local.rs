@@ -4,12 +4,18 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex};
 
 use ikshaka_policy::AtomicKillSwitch;
 use tokio::process::{Child, Command};
+#[cfg(target_os = "linux")]
+use uuid::Uuid;
 
 use crate::env::build_sanitized_env;
 use crate::exec::{execute_piped_oneshot, spawn_sandbox_command};
+#[cfg(target_os = "linux")]
+use crate::fs_guard::ensure_no_symlink_components;
 use crate::fs_guard::reject_symlink_or_reparse;
 use crate::{LocalSandboxConfig, SandboxError, SandboxNetworkMode};
 
@@ -30,13 +36,19 @@ pub struct SandboxOutput {
 #[derive(Debug, Clone)]
 pub struct LocalSandboxRunner {
     config: LocalSandboxConfig,
+    #[cfg(target_os = "linux")]
+    staged_dirs: Arc<StagedDirCleanup>,
 }
 
 impl LocalSandboxRunner {
     /// Creates a new local sandbox runner after validating all configuration invariants.
     pub fn new(config: LocalSandboxConfig) -> Result<Self, SandboxError> {
         config.validate()?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            #[cfg(target_os = "linux")]
+            staged_dirs: Arc::default(),
+        })
     }
 
     /// Returns a reference to the validated [`LocalSandboxConfig`].
@@ -53,8 +65,21 @@ impl LocalSandboxRunner {
         self.config.validate()?;
         validate_args(args)?;
         let env_map = build_sanitized_env(&self.config)?;
-        let (cmd, runtime_name) = self.build_platform_command(program, args, &env_map)?;
-        spawn_sandbox_command(cmd, runtime_name)
+        #[cfg(target_os = "linux")]
+        {
+            let (cmd, runtime_name, stage_guard) =
+                self.build_linux_bwrap_command(program, args, &env_map)?;
+            let child = spawn_sandbox_command(cmd, runtime_name)?;
+            if let Some(guard) = stage_guard {
+                self.staged_dirs.push(guard.into_path());
+            }
+            Ok(child)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (cmd, runtime_name) = self.build_platform_command(program, args, &env_map)?;
+            spawn_sandbox_command(cmd, runtime_name)
+        }
     }
 
     /// Runs a command to completion inside the OS sandbox, enforcing `timeout_secs`,
@@ -70,33 +95,44 @@ impl LocalSandboxRunner {
         let env_map = build_sanitized_env(&self.config)?;
 
         #[cfg(target_os = "linux")]
-        let _tmpfs_guard = if is_linux_root() {
-            Some(TmpfsNoexecGuard::mount(&self.config.scratch_dir)?)
-        } else {
-            None
-        };
-
-        let (cmd, runtime_name) = self.build_platform_command(program, args, &env_map)?;
-        execute_piped_oneshot(
-            cmd,
-            runtime_name,
-            self.config.timeout_secs,
-            self.config.max_output_bytes,
-            kill_switch,
-        )
-        .await
+        {
+            let _tmpfs_guard = if is_linux_root() {
+                Some(TmpfsNoexecGuard::mount(&self.config.scratch_dir)?)
+            } else {
+                None
+            };
+            let (cmd, runtime_name, _stage_guard) =
+                self.build_linux_bwrap_command(program, args, &env_map)?;
+            execute_piped_oneshot(
+                cmd,
+                runtime_name,
+                self.config.timeout_secs,
+                self.config.max_output_bytes,
+                kill_switch,
+            )
+            .await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (cmd, runtime_name) = self.build_platform_command(program, args, &env_map)?;
+            execute_piped_oneshot(
+                cmd,
+                runtime_name,
+                self.config.timeout_secs,
+                self.config.max_output_bytes,
+                kill_switch,
+            )
+            .await
+        }
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn build_platform_command(
         &self,
         program: &Path,
         args: &[String],
         env_map: &BTreeMap<String, String>,
     ) -> Result<(Command, &'static str), SandboxError> {
-        #[cfg(target_os = "linux")]
-        {
-            self.build_linux_bwrap_command(program, args, env_map)
-        }
         #[cfg(target_os = "macos")]
         {
             self.build_macos_seatbelt_command(program, args, env_map)
@@ -105,7 +141,7 @@ impl LocalSandboxRunner {
         {
             self.build_windows_command(program, args, env_map)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let _ = (program, args, env_map);
             Err(SandboxError::RuntimeUnavailable {
@@ -121,13 +157,14 @@ impl LocalSandboxRunner {
         program: &Path,
         args: &[String],
         env_map: &BTreeMap<String, String>,
-    ) -> Result<(Command, &'static str), SandboxError> {
+    ) -> Result<(Command, &'static str, Option<StagedDirGuard>), SandboxError> {
         let canonical_program = resolve_canonical_program(program)?;
         let sandbox_prog_name = program
             .file_name()
             .or_else(|| canonical_program.file_name())
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\0'))
+            .map(str::to_owned)
             .ok_or_else(|| SandboxError::Validation {
                 field: "program".to_owned(),
                 reason: "unable to derive safe program basename".to_owned(),
@@ -147,10 +184,19 @@ impl LocalSandboxRunner {
         }
 
         let is_root = is_linux_root();
+        let (mount_program, stage_guard) =
+            if is_root && !is_world_traversable_and_readable(&canonical_program) {
+                let (staged_path, guard) =
+                    stage_program_for_root_userns(&canonical_program, &sandbox_prog_name)?;
+                (staged_path, Some(guard))
+            } else {
+                (canonical_program, None)
+            };
+
         let bwrap_args = build_bwrap_args(
             &self.config,
-            &canonical_program,
-            sandbox_prog_name,
+            &mount_program,
+            &sandbox_prog_name,
             env_map,
             args,
             is_root,
@@ -164,7 +210,7 @@ impl LocalSandboxRunner {
         let mut cmd = Command::new(bwrap_bin);
         cmd.env_clear();
         cmd.args(&bwrap_args);
-        Ok((cmd, "bwrap"))
+        Ok((cmd, "bwrap", stage_guard))
     }
 
     #[cfg(target_os = "macos")]
@@ -345,6 +391,145 @@ fn verify_dir_no_leaf_symlink(dir: &Path, field: &str) -> Result<(), SandboxErro
 fn is_linux_root() -> bool {
     use std::os::unix::fs::MetadataExt;
     fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+struct StagedDirCleanup {
+    dirs: Mutex<Vec<PathBuf>>,
+}
+
+#[cfg(target_os = "linux")]
+impl StagedDirCleanup {
+    fn push(&self, dir: PathBuf) {
+        if let Ok(mut guard) = self.dirs.lock() {
+            guard.push(dir);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StagedDirCleanup {
+    fn drop(&mut self) {
+        if let Ok(guard) = self.dirs.lock() {
+            for dir in guard.iter() {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct StagedDirGuard {
+    dir: Option<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl StagedDirGuard {
+    fn into_path(mut self) -> PathBuf {
+        self.dir.take().unwrap_or_default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StagedDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_dir_world_traversable(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut prefix = PathBuf::new();
+    for comp in dir.components() {
+        prefix.push(comp);
+        if matches!(comp, Component::RootDir) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&prefix) else {
+            return false;
+        };
+        if !meta.is_dir() || (meta.permissions().mode() & 0o001) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn is_world_traversable_and_readable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(file_meta) = fs::metadata(path) else {
+        return false;
+    };
+    if (file_meta.permissions().mode() & 0o005) != 0o005 {
+        return false;
+    }
+    path.parent().is_none_or(is_dir_world_traversable)
+}
+
+/// Copies a binary residing under a restricted host directory (e.g. `0750` `/home/runner` when
+/// running under `sudo`) into a world-traversable `0755`/`0555` temp directory so `bwrap` can
+/// `--ro-bind` it after `clone(CLONE_NEWUSER)` drops host `CAP_DAC_READ_SEARCH`.
+#[cfg(target_os = "linux")]
+fn stage_program_for_root_userns(
+    canonical_program: &Path,
+    sandbox_prog_name: &str,
+) -> Result<(PathBuf, StagedDirGuard), SandboxError> {
+    use std::fs::{DirBuilder, OpenOptions};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    let candidate_temp = std::env::temp_dir();
+    let stage_base = if ensure_no_symlink_components(&candidate_temp, true).is_ok()
+        && is_dir_world_traversable(&candidate_temp)
+    {
+        candidate_temp
+    } else {
+        let fallback = PathBuf::from("/tmp");
+        ensure_no_symlink_components(&fallback, true)?;
+        fallback
+    };
+
+    let stage_dir = stage_base.join(format!("ikshaka-sbx-bin-{}", Uuid::now_v7()));
+    DirBuilder::new().mode(0o755).create(&stage_dir)?;
+    let guard = StagedDirGuard {
+        dir: Some(stage_dir.clone()),
+    };
+    fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o755))?;
+
+    let mut src = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(canonical_program)?;
+    let src_meta = src.metadata()?;
+    reject_symlink_or_reparse(canonical_program, &src_meta)?;
+    if !src_meta.file_type().is_file() {
+        return Err(SandboxError::Validation {
+            field: "program".to_owned(),
+            reason: format!(
+                "program `{}` is not a regular file",
+                canonical_program.display()
+            ),
+        });
+    }
+
+    let staged_path = stage_dir.join(sandbox_prog_name);
+    let mut dst = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o555)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&staged_path)?;
+    std::io::copy(&mut src, &mut dst)?;
+    dst.set_permissions(fs::Permissions::from_mode(0o555))?;
+    dst.sync_all()?;
+
+    Ok((staged_path, guard))
 }
 
 #[cfg(target_os = "linux")]
