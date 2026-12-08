@@ -154,7 +154,7 @@ struct TestHarness {
 impl TestHarness {
     fn new(profile: SecurityProfile) -> Self {
         let root = TempDirGuard::new("ikshaka-ext-test");
-        let ext_root = root.path().join("extensions");
+        let raw_ext_root = root.path().join("extensions");
         let core_root = root.path().join("ikshaka-core-bin");
         let hermes_root = root.path().join(".hermes");
         std::fs::create_dir_all(&core_root).expect("create core root");
@@ -169,13 +169,14 @@ impl TestHarness {
         let sqlite =
             Arc::new(SqliteStore::open(root.path().join("state.sqlite3")).expect("open sqlite"));
         let manager = IsolatedExtensionManager::new(
-            ext_root.clone(),
+            raw_ext_root,
             vec![core_root.clone(), hermes_root.clone()],
             Arc::clone(&gate),
             Arc::clone(&kill),
             Arc::clone(&sqlite),
         )
         .expect("create manager");
+        let ext_root = manager.extensions_root().to_path_buf();
 
         Self {
             _root: root,
@@ -261,11 +262,14 @@ async fn full_tar_gz_lifecycle_install_upgrade_and_rollback_with_audit_chain() {
     assert!(report.lockfile_verified);
     assert_eq!(
         report.quarantine_dir,
-        h.ext_root.join("quarantine/whois-mcp/1.0.0")
+        h.ext_root
+            .join("quarantine")
+            .join("whois-mcp")
+            .join("1.0.0")
     );
     assert_eq!(
         report.install_dir,
-        h.ext_root.join("installed/whois-mcp/1.0.0")
+        h.ext_root.join("installed").join("whois-mcp").join("1.0.0")
     );
     assert_eq!(report.allowed_domains, vec!["whois.iana.org"]);
 
@@ -285,7 +289,12 @@ async fn full_tar_gz_lifecycle_install_upgrade_and_rollback_with_audit_chain() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let q_payload = h.ext_root.join("quarantine/whois-mcp/1.0.0/payload.bin");
+        let q_payload = h
+            .ext_root
+            .join("quarantine")
+            .join("whois-mcp")
+            .join("1.0.0")
+            .join("payload.bin");
         let mode = std::fs::metadata(&q_payload).unwrap().permissions().mode() & 0o777;
         assert_eq!(
             mode, 0o600,
@@ -337,7 +346,13 @@ async fn full_tar_gz_lifecycle_install_upgrade_and_rollback_with_audit_chain() {
     assert_eq!(installed_v1.state, ExtensionState::InstalledPinned);
     assert_eq!(installed_v1.version, "1.0.0");
     assert_eq!(installed_v1.previous_version, None);
-    assert!(!h.ext_root.join("quarantine/whois-mcp/1.0.0").exists());
+    assert!(
+        !h.ext_root
+            .join("quarantine")
+            .join("whois-mcp")
+            .join("1.0.0")
+            .exists()
+    );
 
     let (active_ver, active_dir) = h
         .manager
@@ -346,20 +361,24 @@ async fn full_tar_gz_lifecycle_install_upgrade_and_rollback_with_audit_chain() {
         .expect("active install dir v1");
     assert_eq!(active_ver, "1.0.0");
     assert_eq!(
-        std::fs::read(active_dir.join("bin/server.py")).unwrap(),
+        std::fs::read(active_dir.join("bin").join("server.py")).unwrap(),
         b"print('whois v1.0.0')\n"
     );
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let script_mode = std::fs::metadata(active_dir.join("bin/server.py"))
+        let script_mode = std::fs::metadata(active_dir.join("bin").join("server.py"))
             .unwrap()
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(script_mode, 0o444);
-        let active_ptr = h.ext_root.join("installed/whois-mcp/active_version.json");
+        let active_ptr = h
+            .ext_root
+            .join("installed")
+            .join("whois-mcp")
+            .join("active_version.json");
         assert!(
             !std::fs::symlink_metadata(&active_ptr)
                 .unwrap()
@@ -452,7 +471,7 @@ async fn full_tar_gz_lifecycle_install_upgrade_and_rollback_with_audit_chain() {
         .expect("1.0.0 restored");
     assert_eq!(restored_ver, "1.0.0");
     assert_eq!(
-        std::fs::read(restored_dir.join("bin/server.py")).unwrap(),
+        std::fs::read(restored_dir.join("bin").join("server.py")).unwrap(),
         b"print('whois v1.0.0')\n"
     );
 
@@ -563,7 +582,7 @@ fn core_isolation_rejects_overlapping_and_symlinked_roots() {
     ));
 
     // Inside hermes root (even when nested dir does not exist yet!)
-    let inside_hermes = hermes_dir.join("skills/external-ext");
+    let inside_hermes = hermes_dir.join("skills").join("external-ext");
     assert!(matches!(
         IsolatedExtensionManager::new(
             inside_hermes.clone(),
@@ -584,6 +603,19 @@ fn core_isolation_rejects_overlapping_and_symlinked_roots() {
         IsolatedExtensionManager::new(
             root.path().to_path_buf(),
             forbidden.clone(),
+            Arc::clone(&gate),
+            Arc::clone(&kill),
+            Arc::clone(&sqlite),
+        ),
+        Err(ExtensionError::PolicyViolation { rule, .. }) if rule == "extensions.core_isolation"
+    ));
+
+    // Canonicalized forbidden root vs uncanonicalized nested extensions_root (Windows 8.3 / macOS /var)
+    let canon_core = std::fs::canonicalize(&core_dir).unwrap();
+    assert!(matches!(
+        IsolatedExtensionManager::new(
+            core_dir.join("nested-ext"),
+            vec![canon_core],
             Arc::clone(&gate),
             Arc::clone(&kill),
             Arc::clone(&sqlite),
@@ -661,7 +693,12 @@ async fn integrity_and_toctou_tampering_rejected() {
         .quarantine(valid_manifest.clone(), &payload)
         .await
         .unwrap();
-    let payload_path = h.ext_root.join("quarantine/toctou-ext/1.0.0/payload.bin");
+    let payload_path = h
+        .ext_root
+        .join("quarantine")
+        .join("toctou-ext")
+        .join("1.0.0")
+        .join("payload.bin");
     std::fs::write(&payload_path, b"tampered payload").unwrap();
     assert!(matches!(
         h.manager.inspect("toctou-ext").await,
@@ -1184,7 +1221,12 @@ async fn approval_lifecycle_bypass_autonomous_scope_drift_and_replay_rejected() 
             "alice",
         )
         .unwrap();
-    let manifest_disk_path = h.ext_root.join("quarantine/auth-ext/1.0.0/manifest.json");
+    let manifest_disk_path = h
+        .ext_root
+        .join("quarantine")
+        .join("auth-ext")
+        .join("1.0.0")
+        .join("manifest.json");
     let mut drifted_manifest: ExtensionManifest =
         serde_json::from_slice(&std::fs::read(&manifest_disk_path).unwrap()).unwrap();
     drifted_manifest
@@ -1365,7 +1407,12 @@ async fn rollback_succeeds_during_kill_switch_and_catches_pinned_file_tampering(
     // Tamper 1.0.0 pinned file on disk
     let v1_script = h
         .ext_root
-        .join("installed/rb-ext/1.0.0/files/bin/server.py");
+        .join("installed")
+        .join("rb-ext")
+        .join("1.0.0")
+        .join("files")
+        .join("bin")
+        .join("server.py");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1456,7 +1503,13 @@ async fn rollback_succeeds_during_kill_switch_and_catches_pinned_file_tampering(
         .unwrap();
     h.manager.install_pinned("rb-extra", &t5).await.unwrap();
 
-    let rogue_file = h.ext_root.join("installed/rb-extra/1.0.0/files/rogue.sh");
+    let rogue_file = h
+        .ext_root
+        .join("installed")
+        .join("rb-extra")
+        .join("1.0.0")
+        .join("files")
+        .join("rogue.sh");
     std::fs::write(&rogue_file, b"rogue").unwrap();
     assert!(matches!(
         h.manager.rollback("rb-extra").await,
