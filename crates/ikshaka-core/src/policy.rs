@@ -192,6 +192,8 @@ pub struct ApprovalTicket {
     pub canonical_arguments_digest: String,
     pub target: String,
     pub session_id: String,
+    #[serde(default)]
+    pub artifact_sha256: Option<ArtifactId>,
     pub scope: ApprovalScope,
     pub expiry_utc: DateTime<Utc>,
     pub operator_id: String,
@@ -202,7 +204,7 @@ pub struct ApprovalTicket {
 
 impl ApprovalTicket {
     /// Issues a ticket cryptographically bound to `(ticket_id, request_id, op, args_digest,
-    /// target, session, scope, expiry, operator, issued_at)`.
+    /// target, session, artifact_sha256, scope, expiry, operator, issued_at)`.
     pub fn issue(
         request: &ApprovalRequest,
         scope: ApprovalScope,
@@ -231,6 +233,7 @@ impl ApprovalTicket {
             &request.canonical_arguments_digest,
             &request.target,
             &request.session_id,
+            request.artifact_sha256.as_ref().map(ArtifactId::as_str),
             scope,
             expiry_utc,
             &operator_id,
@@ -244,6 +247,7 @@ impl ApprovalTicket {
             canonical_arguments_digest: request.canonical_arguments_digest.clone(),
             target: request.target.clone(),
             session_id: request.session_id.clone(),
+            artifact_sha256: request.artifact_sha256.clone(),
             scope,
             expiry_utc,
             operator_id,
@@ -261,6 +265,7 @@ impl ApprovalTicket {
         canonical_arguments_digest: &str,
         target: &str,
         session_id: &str,
+        artifact_sha256: Option<&str>,
         scope: ApprovalScope,
         expiry_utc: DateTime<Utc>,
         operator_id: &str,
@@ -275,6 +280,7 @@ impl ApprovalTicket {
             canonical_arguments_digest,
             target,
             session_id,
+            artifact_sha256,
             scope,
             expiry_str,
             operator_id,
@@ -291,6 +297,7 @@ impl ApprovalTicket {
             &self.canonical_arguments_digest,
             &self.target,
             &self.session_id,
+            self.artifact_sha256.as_ref().map(ArtifactId::as_str),
             self.scope,
             self.expiry_utc,
             &self.operator_id,
@@ -343,6 +350,11 @@ impl ApprovalTicket {
                     reason: format!("{field} mismatch"),
                 });
             }
+        }
+        if self.artifact_sha256 != request.artifact_sha256 {
+            return Err(CoreError::TicketMismatch {
+                reason: "artifact_sha256 mismatch".to_owned(),
+            });
         }
 
         verify_request_arguments_digest(request)?;

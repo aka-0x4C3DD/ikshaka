@@ -379,6 +379,107 @@ fn approval_ticket_enforces_exact_parameter_binding_expiry_and_revocation() {
 }
 
 #[test]
+fn approval_ticket_binds_artifact_sha256_cryptographically_and_fails_closed_on_drift() {
+    let now = Utc::now();
+    let art_a = ArtifactId::from_bytes(b"artifact-alpha");
+    let art_b = ArtifactId::from_bytes(b"artifact-beta");
+
+    let mut req_a = ApprovalRequest::new(
+        "egress.hybrid_image",
+        serde_json::json!({"artifact_id": art_a.as_str()}),
+        art_a.as_str(),
+        "sess-art",
+        BlastRadiusTier::HighImpact,
+        "revoke image egress",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .expect("valid request");
+    req_a.artifact_sha256 = Some(art_a.clone());
+
+    let tick_a = ApprovalTicket::issue(
+        &req_a,
+        ApprovalScope::AllowOnce,
+        now + TimeDelta::minutes(10),
+        "operator-alice",
+        now,
+    )
+    .expect("issue ticket");
+    assert_eq!(tick_a.artifact_sha256.as_ref(), Some(&art_a));
+    tick_a.verify_integrity().expect("integrity verifies");
+    tick_a
+        .verify_binding(&req_a, now + TimeDelta::seconds(5))
+        .expect("binding verifies");
+
+    // JSON roundtrip preserves artifact_sha256 binding
+    let json = serde_json::to_string(&tick_a).expect("serialize");
+    let decoded: ApprovalTicket = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(decoded.artifact_sha256.as_ref(), Some(&art_a));
+    decoded.verify_integrity().expect("roundtrip integrity");
+    decoded
+        .verify_binding(&req_a, now + TimeDelta::seconds(5))
+        .expect("roundtrip binding");
+
+    // Request drift on artifact_sha256 (Some(art_b) or None) must fail TicketMismatch
+    let mut req_b = req_a.clone();
+    req_b.artifact_sha256 = Some(art_b.clone());
+    assert!(matches!(
+        tick_a.verify_binding(&req_b, now),
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    let mut req_none = req_a.clone();
+    req_none.artifact_sha256 = None;
+    assert!(matches!(
+        tick_a.verify_binding(&req_none, now),
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    // Mutating ticket.artifact_sha256 (to Some(art_b) or None) fails verify_integrity & verify_binding
+    let mut tampered_to_b = tick_a.clone();
+    tampered_to_b.artifact_sha256 = Some(art_b);
+    assert!(matches!(
+        tampered_to_b.verify_integrity(),
+        Err(CoreError::IntegrityMismatch { .. })
+    ));
+    assert!(matches!(
+        tampered_to_b.verify_binding(&req_a, now),
+        Err(CoreError::TicketMismatch { .. })
+    ));
+    assert!(matches!(
+        tampered_to_b.verify_binding(&req_b, now),
+        Err(CoreError::IntegrityMismatch { .. })
+    ));
+
+    let mut tampered_to_none = tick_a;
+    tampered_to_none.artifact_sha256 = None;
+    assert!(matches!(
+        tampered_to_none.verify_integrity(),
+        Err(CoreError::IntegrityMismatch { .. })
+    ));
+    assert!(matches!(
+        tampered_to_none.verify_binding(&req_a, now),
+        Err(CoreError::TicketMismatch { .. })
+    ));
+
+    // Ticket issued with None rejects request carrying Some(art_a)
+    let tick_none = ApprovalTicket::issue(
+        &req_none,
+        ApprovalScope::AllowOnce,
+        now + TimeDelta::minutes(10),
+        "operator-alice",
+        now,
+    )
+    .expect("issue none ticket");
+    assert_eq!(tick_none.artifact_sha256, None);
+    assert!(matches!(
+        tick_none.verify_binding(&req_a, now),
+        Err(CoreError::TicketMismatch { .. })
+    ));
+}
+
+#[test]
 fn validate_human_operator_id_and_watchlist_canonical_arguments_enforce_contracts() {
     for valid in ["operator-alice", "alice", "soc-analyst-1", "j.doe", "aiyan"] {
         validate_human_operator_id(valid)

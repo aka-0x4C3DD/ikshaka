@@ -509,14 +509,22 @@ impl PolicyApprovalGate {
             .map_err(|_| CoreError::Internal("ledger lock poisoned".to_owned()))?;
         let now = Utc::now();
         ledger.prune_expired(now);
-        self.verify_ticket_with_ledger(&ledger, active, request, ticket, now, false)?;
-
-        if matches!(ticket.scope, ApprovalScope::AllowOnce) {
-            if ledger
+        let is_active_coordinated = matches!(ticket.scope, ApprovalScope::AllowOnce)
+            && ledger
                 .active_coordinated_dispatches
                 .get(&ticket.ticket_id)
-                .is_some_and(|b| b == &ticket.binding_sha256)
-            {
+                .is_some_and(|b| b == &ticket.binding_sha256);
+        self.verify_ticket_with_ledger(
+            &ledger,
+            active,
+            request,
+            ticket,
+            now,
+            !is_active_coordinated,
+        )?;
+
+        if matches!(ticket.scope, ApprovalScope::AllowOnce) {
+            if is_active_coordinated {
                 ledger
                     .active_coordinated_dispatches
                     .remove(&ticket.ticket_id);

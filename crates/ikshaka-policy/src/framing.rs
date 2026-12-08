@@ -186,6 +186,18 @@ pub struct EgressPolicyConfig {
     pub allowlisted_domains: HashSet<String>,
 }
 
+fn normalize_allowlist<I, S>(domains: I) -> HashSet<String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    domains
+        .into_iter()
+        .map(|s| normalize_host(&s.into()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 impl EgressPolicyConfig {
     /// Policy for Stage 2 agent sandboxes in `HybridEdgeCloud` mode.
     pub fn hybrid_sandbox<I, S>(allowlisted_domains: I) -> Self
@@ -197,10 +209,7 @@ impl EgressPolicyConfig {
             topology: DeploymentTopology::HybridEdgeCloud,
             in_agent_sandbox: true,
             require_https: true,
-            allowlisted_domains: allowlisted_domains
-                .into_iter()
-                .map(|s| normalize_host(&s.into()))
-                .collect(),
+            allowlisted_domains: normalize_allowlist(allowlisted_domains),
         }
     }
 
@@ -214,10 +223,7 @@ impl EgressPolicyConfig {
             topology: DeploymentTopology::HybridEdgeCloud,
             in_agent_sandbox: false,
             require_https: true,
-            allowlisted_domains: allowlisted_domains
-                .into_iter()
-                .map(|s| normalize_host(&s.into()))
-                .collect(),
+            allowlisted_domains: normalize_allowlist(allowlisted_domains),
         }
     }
 
@@ -231,10 +237,7 @@ impl EgressPolicyConfig {
             topology: DeploymentTopology::OnPremAirGapped,
             in_agent_sandbox: false,
             require_https: false,
-            allowlisted_domains: lan_allowlist
-                .into_iter()
-                .map(|s| normalize_host(&s.into()))
-                .collect(),
+            allowlisted_domains: normalize_allowlist(lan_allowlist),
         }
     }
 }
@@ -340,9 +343,19 @@ pub fn validate_egress_url(raw_url: &str, policy: &EgressPolicyConfig) -> Result
             }
         }
         DeploymentTopology::HybridEdgeCloud => {
-            if !policy.allowlisted_domains.is_empty()
-                && !host_matches_allowlist(&host, &policy.allowlisted_domains)
+            if policy
+                .allowlisted_domains
+                .iter()
+                .all(|d| d.trim().is_empty())
             {
+                return Err(CoreError::PolicyViolation {
+                    rule: "egress.allowlist_empty".to_owned(),
+                    reason:
+                        "HybridEdgeCloud egress requires a non-empty allowlisted_domains policy"
+                            .to_owned(),
+                });
+            }
+            if !host_matches_allowlist(&host, &policy.allowlisted_domains) {
                 return Err(CoreError::PolicyViolation {
                     rule: "egress.domain_not_allowlisted".to_owned(),
                     reason: format!("host `{host}` is not in Hybrid allowlist"),

@@ -21,8 +21,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::redaction::{
-    PseudonymKind, SecretScrubber, SessionPseudonymizer, is_internal_ip, merge_counts,
-    try_match_ip_at,
+    PseudonymKind, SECRET_PREFIXES, SecretScrubber, SessionPseudonymizer, has_token_start_boundary,
+    is_internal_ip, is_json_escape_boundary, merge_counts, try_match_ip_at,
 };
 
 const ENTRY_MANIFEST: &str = "manifest.json";
@@ -145,7 +145,10 @@ fn exclude_kv_field(
         let matched_json = rest.strip_prefix(&format!("\"{key}\""));
         let matched_plain = if matched_json.is_none()
             && rest.starts_with(key)
-            && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b',')
+            && (i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || bytes[i - 1] == b','
+                || is_json_escape_boundary(bytes, i))
         {
             Some(&rest[key.len()..])
         } else {
@@ -245,7 +248,7 @@ fn pseudonymize_windows_sids(
     let bytes = input.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if input[i..].starts_with("S-1-") && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+        if input[i..].starts_with("S-1-") && has_token_start_boundary(bytes, i) {
             let mut end = i + 4;
             let mut dash_count = 2usize;
             let mut valid = true;
@@ -287,17 +290,18 @@ pub fn verify_no_residual_leaks(scrubbed: &str) -> Result<(), CoreError> {
             reason: "unredacted PEM private key survived scrubbing".to_owned(),
         });
     }
-    for prefix in [
-        "sk-", "ghp_", "gho_", "ghs_", "glpat-", "AIza", "pypi-", "npm_", "AKIA", "ASIA", "xoxb-",
-        "eyJ",
-    ] {
-        let mut search = scrubbed;
-        while let Some(pos) = search.find(prefix) {
-            let after = &search[pos + prefix.len()..];
-            let boundary_ok = pos == 0 || !search.as_bytes()[pos - 1].is_ascii_alphanumeric();
+    let bytes = scrubbed.as_bytes();
+    for prefix in SECRET_PREFIXES {
+        let mut offset = 0usize;
+        while let Some(rel) = scrubbed[offset..].find(prefix) {
+            let pos = offset + rel;
+            let after = &scrubbed[pos + prefix.len()..];
+            let boundary_ok = has_token_start_boundary(bytes, pos);
             let token_chars = after
                 .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                .take_while(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/')
+                })
                 .count();
             if boundary_ok && token_chars >= 4 {
                 return Err(CoreError::PolicyViolation {
@@ -305,13 +309,43 @@ pub fn verify_no_residual_leaks(scrubbed: &str) -> Result<(), CoreError> {
                     reason: format!("unredacted secret prefix `{prefix}` survived scrubbing"),
                 });
             }
-            search = &search[pos + prefix.len()..];
+            offset = pos + prefix.len();
         }
     }
-    // Check no unredacted internal IPv4 or IPv6 literals remain
-    let bytes = scrubbed.as_bytes();
+    // Check no unredacted Bearer/Basic auth headers or internal IPv4/IPv6 literals remain
     let mut i = 0usize;
     while i < bytes.len() {
+        for kw in [
+            "Bearer ", "bearer ", "BEARER ", "Basic ", "basic ", "BASIC ",
+        ] {
+            if scrubbed[i..].starts_with(kw) && has_token_start_boundary(bytes, i) {
+                let after = scrubbed[i + kw.len()..].trim_start_matches(' ');
+                if let Some(&first_b) = after.as_bytes().first()
+                    && !after.starts_with("[REDACTED:")
+                    && !matches!(
+                        first_b,
+                        b'\n'
+                            | b'\r'
+                            | b'\t'
+                            | b'"'
+                            | b'\''
+                            | b','
+                            | b';'
+                            | b')'
+                            | b'>'
+                            | b'&'
+                            | b'\\'
+                            | b'}'
+                            | b']'
+                    )
+                {
+                    return Err(CoreError::PolicyViolation {
+                        rule: "diag_scrubber.residual_leak".to_owned(),
+                        reason: format!("unredacted `{}` credential survived scrubbing", kw.trim()),
+                    });
+                }
+            }
+        }
         if let Some((end, ip)) = try_match_ip_at(scrubbed, i) {
             if is_internal_ip(ip) {
                 return Err(CoreError::PolicyViolation {
