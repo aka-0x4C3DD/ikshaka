@@ -4,6 +4,11 @@
 //! capability gateway, and SSRF-validated outbound HTTP research proxy.
 
 pub mod error;
+pub mod firewall;
+pub mod mcp;
+pub mod pool;
+pub mod proxy;
+pub mod transport;
 
 use agent_client_protocol::{
     schema::ProtocolVersion as AcpProtocolVersion, v1::schema::InitializeRequest,
