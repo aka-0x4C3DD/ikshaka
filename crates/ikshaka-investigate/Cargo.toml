@@ -1,0 +1,56 @@
+[package]
+name = "ikshaka-investigate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+tier-privileged = []
+tier-live-byo = []
+
+[dependencies]
+agent-client-protocol.workspace = true
+agent-client-protocol-schema.workspace = true
+axum.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+ikshaka-bus = { path = "../ikshaka-bus", version = "0.1.0" }
+ikshaka-chatboard = { path = "../ikshaka-chatboard", version = "0.1.0" }
+ikshaka-core = { path = "../ikshaka-core", version = "0.1.0" }
+ikshaka-extensions = { path = "../ikshaka-extensions", version = "0.1.0" }
+ikshaka-graph = { path = "../ikshaka-graph", version = "0.1.0" }
+ikshaka-policy = { path = "../ikshaka-policy", version = "0.1.0" }
+ikshaka-sandbox = { path = "../ikshaka-sandbox", version = "0.1.0" }
+ikshaka-storage = { path = "../ikshaka-storage", version = "0.1.0" }
+ikshaka-triage = { path = "../ikshaka-triage", version = "0.1.0" }
+reqwest.workspace = true
+rmcp.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process", "net", "sync", "time", "io-util", "rt", "macros", "fs"] }
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+ikshaka-ingest = { path = "../ikshaka-ingest", version = "0.1.0" }
+rcgen.workspace = true
+
+[[test]]
+name = "stg2_01_acp_mcp_wire"
+path = "tests/stg2_01_acp_mcp_wire.rs"
+harness = false
+
+[lints]
+workspace = true

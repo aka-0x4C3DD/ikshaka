@@ -3,9 +3,10 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use ikshaka_core::{
-    ApprovalScope, ApprovalTicket, ChatboardPost, CoreError, DiagnosticArchiveFormat, EntityKind,
-    ExtensionManifest, IocWatchlistProposal, PostProvenance, RedactionState, SecurityProfile,
-    Severity, TriageVerdict, WatchlistAction, canonical_json_sha256, validate_human_operator_id,
+    AgentTransportMode, ApprovalScope, ApprovalTicket, ChatboardPost, CoreError,
+    DiagnosticArchiveFormat, EntityKind, ExtensionManifest, IocWatchlistProposal, PostProvenance,
+    RedactionState, SecurityProfile, Severity, TriageVerdict, WatchlistAction,
+    canonical_json_sha256, validate_human_operator_id,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
@@ -165,16 +166,27 @@ pub enum AuditPayload {
         total_bytes: u64,
         truncated: bool,
     },
+    Stage2GatewayCall {
+        session_id: String,
+        transport_mode: AgentTransportMode,
+        host_os_sandboxed: bool,
+        protocol: String,
+        method: String,
+        arguments_sha256: String,
+        decision: String,
+        ticket_sha256: Option<String>,
+    },
 }
 
 impl AuditPayload {
-    fn kind_str(&self) -> &'static str {
+    pub fn kind_str(&self) -> &'static str {
         match self {
             Self::ApprovalTicket(_) => "approval_ticket",
             Self::ExtensionManifest(_) => "extension_manifest",
             Self::SecurityProfileChange { .. } => "security_profile_change",
             Self::HybridEgressAttestation { .. } => "hybrid_egress_attestation",
             Self::DiagnosticBundleExport { .. } => "diagnostic_bundle_export",
+            Self::Stage2GatewayCall { .. } => "stage2_gateway_call",
         }
     }
 }

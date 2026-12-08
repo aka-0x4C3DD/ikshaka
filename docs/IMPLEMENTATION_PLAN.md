@@ -1,6 +1,6 @@
 # Ikshaka Implementation Plan & Dependency Matrix
 
-**Status:** Phase 2 Implementation Active (`feat/phase-2-detect`, Phase 0 `DONE @ 95e20c9`, Phase 1 `DONE @ 948b32f`, 2026-12-08)
+**Status:** Phase 3 Implementation Active (`feat/phase-3-investigate`, Phase 0 `DONE @ 95e20c9`, Phase 1 `DONE @ 948b32f`, Phase 2 `DONE @ bd6f613`, 2026-12-08)
 **Toolchain Floor:** `rustc >= 1.100` (verified local `1.100.1`), `rustup` channel `stable`, `cargo-deny 0.22.3` (MSRV `1.95.0`).
 **Architecture:** 2 headless-compatible Rust binaries (`ikshakad` headless daemon with zero GUI/rendering deps + `ikshaka` CLI/Ratatui TUI with modular OpenUI rendering), 100% BYO Stage 1 (`POST /v1/systemone`) and BYO 3-transport Stage 2 Hermes, and 3 SOC-native zero-mock CI tiers (`Tier 1`, `tier-privileged`, `tier-live-byo`).
 
@@ -8,7 +8,7 @@
 
 ## 1. Verified Toolchain, Crate & CI/CD Dependency Matrix
 
-All versions below were verified directly via `cargo info` and `gh release view` on `2026-12-06` (`serde_json 1.0.157`, `toml 1.2.3`, Phase 1 `ikshaka-ingest` pins refreshed `2026-12-07`, and Phase 2 `ikshaka-graph`/`ikshaka-triage` pins verified `2026-12-08`; strictly excluding pre-release defaults such as `rustls 0.24.0-dev.3`, `redis 2.0.0-rc.5`, and placeholder `ratatui-canvas 0.0.0`, and excluding all desktop GUI libraries `iced`, `gtk`, `ashpd`, `reis`, plus duplicate/bloat crates `tantivy` and `sqlx`):
+All versions below were verified directly via `cargo info` and `gh release view` on `2026-12-06` (`serde_json 1.0.157`, `toml 1.2.3`, Phase 1 `ikshaka-ingest` pins refreshed `2026-12-07`, Phase 2 `ikshaka-graph`/`ikshaka-triage` pins verified `2026-12-08`, and Phase 3 `ikshaka-sandbox`/`ikshaka-extensions`/`ikshaka-chatboard`/`ikshaka-investigate` pins verified `2026-12-08`; strictly excluding pre-release defaults such as `rustls 0.24.0-dev.3`, `redis 2.0.0-rc.5`, and placeholder `ratatui-canvas 0.0.0`, and excluding all desktop GUI libraries `iced`, `gtk`, `ashpd`, `reis`, plus duplicate/bloat crates `tantivy` and `sqlx`):
 
 ### 1.1 Core, Concurrency, Crypto, Sandbox & Transport Crates
 
@@ -42,7 +42,7 @@ All versions below were verified directly via `cargo info` and `gh release view`
 | `keyring` | `4.2.0` | `MIT OR Apache-2.0` | `1.88.0` | OS SecretService, macOS Keychain, Windows Credential Manager (zero GitHub tokens) |
 | `petgraph` | `0.8.3` | `MIT OR Apache-2.0` | `1.64` | Stage 1 sliding-window `EntityGraph` & Stage 3 TUI layout |
 | `systemone-core` + `reqwest` | `0.2.0` / `0.13.5` | `MIT` / `MIT OR Apache-2.0` | `1.88` / `1.85.0` | Stage 1 `POST /v1/systemone` pure-Rust `no_std` wire primitives (`systemone-core 0.2.0`) + `reqwest 0.13.5` (`default-features = false`, `rustls-no-provider` + `ring` + `webpki-roots`) to avoid `aws-lc-rs` and duplicate `reqwest 0.12` (BYO System-1 models only) |
-| `agent-client-protocol` / `-schema` | `5.6.1` / `1.22.0` | `Apache-2.0` | `1.88.0` | Pluggable `AgentTransport` host (`hermes acp` Local / Container / Remote) |
+| `agent-client-protocol` / `-schema` | `5.7.0` / `1.23.1` | `Apache-2.0` | `1.88.0` | Pluggable `AgentTransport` host (`hermes acp` Local / Container / Remote) |
 | `rmcp` / `feed-rs` | `3.12.1` / `3.1.0` | `Apache-2.0` / `MIT` | `1.88` / `unknown` | Embedded `ikshaka-mcp` gateway, isolated extension host & Stage 1–2 Threat-Intel RSS hub |
 
 ### 1.3 Native CLI, Ratatui TUI, OpenUI & Pure-Rust Media Crates
@@ -69,7 +69,7 @@ All versions below were verified directly via `cargo info` and `gh release view`
 
 ## 2. Phased Implementation Roadmap (Phase 0 – Phase 7)
 
-> **Current Status:** Planning milestones (`M1–M7`) are complete (`main @ a46121c`), **Phase 0 is `DONE @ 95e20c9`** (`CI 47873466843`, `/teamwork` audit `PASS`), and **Phase 1 is `DONE @ 948b32f`** (`CI 47950301941`, `/teamwork` audit `PASS`). **Phase 2 implementation (`ikshaka-graph` + `ikshaka-triage`) is active** on `feat/phase-2-detect` (`/swarm` executes all implementation, testing, git/CI, and journal work; `/teamwork` strictly checks and audits `/swarm`'s completed phase output before phase sign-off); Phases 3–7 remain queued.
+> **Current Status:** Planning milestones (`M1–M7`) are complete (`main @ a46121c`), **Phase 0 is `DONE @ 95e20c9`** (`CI 47873466843`, `/teamwork` audit `PASS`), **Phase 1 is `DONE @ 948b32f`** (`CI 47950301941`, `/teamwork` audit `PASS`), and **Phase 2 is `DONE @ bd6f613`** (`CI 47992313065`, `/teamwork` audit `PASS`). **Phase 3 implementation (`ikshaka-sandbox` + `ikshaka-extensions` + `ikshaka-chatboard` + `ikshaka-investigate`) is active** on `feat/phase-3-investigate` (`/swarm` executes all implementation, testing, git/CI, and journal work; `/teamwork` strictly checks and audits `/swarm`'s completed phase output before phase sign-off); Phases 4–7 remain queued.
 
 | Phase | Target Crates / Deliverables | Key Engineering Activities | Real-World Exit Gate |
 |---|---|---|---|

@@ -5,14 +5,14 @@
 **Lightweight, modular 3-stage security monitoring, fast triage, deep AI investigation, and human-governed response platform built around a 2-binary pure-Rust core (`ikshakad` headless daemon + `ikshaka` CLI and Ratatui/OpenUI TUI) with 100% BYO telemetry, System-1 models, and agent runtimes.**
 
 > [!NOTE]
-> **Phase 2 Implementation Active (`feat/phase-2-detect`: `ikshaka-graph` + `ikshaka-triage`).**
-> Planning milestones `M1–M7` (`main @ a46121c`), Phase 0 foundation (`DONE @ 95e20c9`, `PASS`: `Cargo.toml`, `deny.toml`, `ikshaka-core`, `ikshaka-bus`, `ikshaka-storage`, `ikshaka-policy`), and Phase 1 ingestion (`DONE @ 948b32f`, `PASS`: `ikshaka-ingest`) are complete. Phase 2 is now verifying Stage 1 (`ikshaka-graph` + `ikshaka-triage`) alongside the verified feasibility analysis, system architecture, STRIDE threat model, 3-tier SOC testing strategy, native CLI/TUI + OpenUI design system, CI/CD workflows, contributor guides, and split Open Build Service (OBS) packaging scaffolding.
+> **Phase 3 Implementation Active (`feat/phase-3-investigate`: `ikshaka-sandbox` + `ikshaka-extensions` + `ikshaka-chatboard` + `ikshaka-investigate`).**
+> Planning milestones `M1–M7` (`main @ a46121c`), Phase 0 foundation (`DONE @ 95e20c9`, `PASS`: `Cargo.toml`, `deny.toml`, `ikshaka-core`, `ikshaka-bus`, `ikshaka-storage`, `ikshaka-policy`), Phase 1 ingestion (`DONE @ 948b32f`, `PASS`: `ikshaka-ingest`), and Phase 2 Stage 1 triage (`DONE @ bd6f613`, `PASS`: `ikshaka-graph` + `ikshaka-triage`) are complete. Phase 3 is now building Stage 2 BYO Hermes 3-transport orchestration, OS/OCI sandboxing, extension lifecycle, and shared RSS Chatboard alongside the verified feasibility analysis, system architecture, STRIDE threat model, 3-tier SOC testing strategy, native CLI/TUI + OpenUI design system, CI/CD workflows, contributor guides, and split Open Build Service (OBS) packaging scaffolding.
 
 ---
 
 ## Quick Start & Repository Status
 
-- **Current Phase:** Phase 2 active (`feat/phase-2-detect`: `ikshaka-graph` + `ikshaka-triage`); Phase 0 (`DONE @ 95e20c9`, `PASS`), Phase 1 (`DONE @ 948b32f`, `PASS`), and planning milestones `M1–M7` (`main @ a46121c`) are complete. Track live progress in [`docs/plan.md`](docs/plan.md) and [`docs/journal.md`](docs/journal.md).
+- **Current Phase:** Phase 3 active (`feat/phase-3-investigate`: `ikshaka-sandbox` + `ikshaka-extensions` + `ikshaka-chatboard` + `ikshaka-investigate`); Phase 0 (`DONE @ 95e20c9`, `PASS`), Phase 1 (`DONE @ 948b32f`, `PASS`), Phase 2 (`DONE @ bd6f613`, `PASS`), and planning milestones `M1–M7` (`main @ a46121c`) are complete. Track live progress in [`docs/plan.md`](docs/plan.md) and [`docs/journal.md`](docs/journal.md).
 - **Clone & Run Local Verification:**
 
   ```bash

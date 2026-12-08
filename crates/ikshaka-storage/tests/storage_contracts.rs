@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
 use ikshaka_core::{
-    ApprovalRequest, ApprovalScope, ApprovalTicket, ArtifactId, ArtifactVault, BlastRadiusTier,
-    BusPriority, ChatboardPost, CoreError, DiagnosticArchiveFormat, EntityKind, EntityRef,
-    EventEnvelope, EventEnvelopeInput, ExtensionKind, ExtensionManifest, ExtensionState,
+    AgentTransportMode, ApprovalRequest, ApprovalScope, ApprovalTicket, ArtifactId, ArtifactVault,
+    BlastRadiusTier, BusPriority, ChatboardPost, CoreError, DiagnosticArchiveFormat, EntityKind,
+    EntityRef, EventEnvelope, EventEnvelopeInput, ExtensionKind, ExtensionManifest, ExtensionState,
     IocWatchlistProposal, NetworkTuple, PostProvenance, ProcessContext, RedactionState,
     SecurityProfile, Severity, SourceKind, TriageOutcome, TriageVerdict, WatchlistAction,
 };
@@ -658,6 +658,60 @@ fn sqlite_audit_ledger_hash_chain_and_tamper_detection() {
         .verify_chain()
         .expect_err("deleted middle row must fail verify_chain");
     assert!(matches!(err, CoreError::IntegrityMismatch { .. }));
+}
+
+#[test]
+fn sqlite_audit_ledger_round_trips_stage2_gateway_call() {
+    let tmp = TempDirGuard::new("ikshaka-storage-stage2-audit");
+    let db_path = tmp.path().join("stage2_audit.sqlite3");
+    let store = SqliteStore::open(&db_path).expect("open SqliteStore");
+
+    let local_call = AuditPayload::Stage2GatewayCall {
+        session_id: "sess-stage2-local-1".to_owned(),
+        transport_mode: AgentTransportMode::LocalSandbox,
+        host_os_sandboxed: AgentTransportMode::LocalSandbox.enforces_host_os_sandbox(),
+        protocol: "mcp".to_owned(),
+        method: "score_with_stage1".to_owned(),
+        arguments_sha256: "a".repeat(64),
+        decision: "allowed_autonomous".to_owned(),
+        ticket_sha256: None,
+    };
+    let remote_call = AuditPayload::Stage2GatewayCall {
+        session_id: "sess-stage2-remote-2".to_owned(),
+        transport_mode: AgentTransportMode::RemoteSshMtls,
+        host_os_sandboxed: AgentTransportMode::RemoteSshMtls.enforces_host_os_sandbox(),
+        protocol: "acp".to_owned(),
+        method: "containment.apply".to_owned(),
+        arguments_sha256: "b".repeat(64),
+        decision: "approved_ticket".to_owned(),
+        ticket_sha256: Some("c".repeat(64)),
+    };
+
+    assert_eq!(local_call.kind_str(), "stage2_gateway_call");
+    assert_eq!(remote_call.kind_str(), "stage2_gateway_call");
+
+    let e1 = store
+        .append_audit_entry(&local_call)
+        .expect("append local Stage2GatewayCall");
+    let e2 = store
+        .append_audit_entry(&remote_call)
+        .expect("append remote Stage2GatewayCall");
+    assert_eq!(e1.seq_id, 1);
+    assert_eq!(e2.seq_id, 2);
+    assert_eq!(e2.prev_hash, e1.entry_hash);
+
+    let status = store.verify_chain().expect("verify Stage2 audit chain");
+    assert_eq!(status.entry_count, 2);
+    assert_eq!(status.head_seq_id, 2);
+    assert_eq!(status.head_hash, e2.entry_hash);
+
+    drop(store);
+    let reopened = SqliteStore::open(&db_path).expect("reopen SqliteStore");
+    let entries = reopened.list_audit_entries().expect("list audit entries");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].payload, local_call);
+    assert_eq!(entries[1].payload, remote_call);
+    assert_eq!(reopened.verify_chain().expect("reverify chain"), status);
 }
 
 #[test]
