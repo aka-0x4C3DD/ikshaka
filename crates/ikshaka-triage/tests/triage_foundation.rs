@@ -1046,13 +1046,44 @@ async fn stage1_triage_engine_pcap_e2e_floor_uncalibrated_lock_outbox_and_circui
 }
 
 #[cfg(unix)]
+struct ShortSocketDirGuard {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl ShortSocketDirGuard {
+    fn new() -> Self {
+        let tag = &Uuid::now_v7().simple().to_string()[..8];
+        let path = PathBuf::from(format!("/tmp/ikt-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create short sock dir");
+        Self { path }
+    }
+
+    fn sock_path(&self, name: &str) -> PathBuf {
+        let sock = self.path.join(name);
+        assert!(
+            sock.as_os_str().len() < 50,
+            "Unix socket path must stay < 50 bytes for macOS SUN_LEN: {}",
+            sock.display()
+        );
+        sock
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShortSocketDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn system1_client_unix_socket_roundtrip_works() {
     use std::os::unix::fs::PermissionsExt;
 
-    let sock_dir = PathBuf::from(format!("/tmp/ik-triage-uds-{}", Uuid::now_v7()));
-    std::fs::create_dir_all(&sock_dir).expect("create short sock dir");
-    let sock_path = sock_dir.join("s1.sock");
+    let sock_dir = ShortSocketDirGuard::new();
+    let sock_path = sock_dir.sock_path("s1.sock");
 
     let state = LoopbackSystem1State::new(None, "escalate_stage2");
     let app = Router::new()
@@ -1089,5 +1120,4 @@ async fn system1_client_unix_socket_roundtrip_works() {
     assert_eq!(eval.outcome_label, "escalate_stage2");
 
     srv_handle.abort();
-    let _ = std::fs::remove_dir_all(&sock_dir);
 }

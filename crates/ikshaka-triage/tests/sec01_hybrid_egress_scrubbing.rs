@@ -15,9 +15,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{TimeDelta, TimeZone, Utc};
 use ikshaka_core::{
-    ApprovalRequest, ApprovalScope, ArtifactId, ArtifactManifest, BlastRadiusTier, EntityKind,
-    EntityRef, EventEnvelope, EventEnvelopeInput, MediaKind, NetworkTuple, ProcessContext,
-    RedactionState, SecurityProfile, Severity, SourceKind, sha256_hex,
+    ApprovalRequest, ApprovalScope, ApprovalTicket, ArtifactId, ArtifactManifest, BlastRadiusTier,
+    EntityKind, EntityRef, EventEnvelope, EventEnvelopeInput, MediaKind, NetworkTuple,
+    ProcessContext, RedactionState, SecurityProfile, Severity, SourceKind, sha256_hex,
 };
 use ikshaka_graph::SlidingEntityGraph;
 use ikshaka_policy::{
@@ -42,7 +42,7 @@ use tokio_rustls::server::TlsStream;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use ikshaka_triage::client::{BoxImageRequest, System1Client};
+use ikshaka_triage::client::{BoxImageRequest, DnsLookupFn, System1Client};
 use ikshaka_triage::profile::{
     CLOUD_JEV_LONG_CONTEXT_MAX_TOKENS_CAP, System1DangerZone, System1EndpointKind,
     System1EndpointProfile, System1Primitive, System1TransportConfig,
@@ -66,6 +66,32 @@ impl TempDirGuard {
 }
 
 impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(unix)]
+struct ShortSocketDirGuard {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl ShortSocketDirGuard {
+    fn new(prefix: &str) -> Self {
+        let tag = &Uuid::now_v7().simple().to_string()[..8];
+        let path = PathBuf::from(format!("/tmp/{prefix}-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create short sock dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShortSocketDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
@@ -582,7 +608,6 @@ async fn sec01_hybrid_egress_scrubs_all_secrets_pseudonymizes_ids_and_audits_sql
         .evaluate_window(&window)
         .await
         .expect("TLS 1.3 POST /v1/systemone succeeds");
-    assert_eq!(eval.prompt_sha256, window.prompt_sha256);
     assert_eq!(eval.outcome_label, "escalate_stage2");
     // Offline T=1.5 scaling reduces 0.94 confidence cleanly while remaining in (0, 1)
     assert!(eval.calibrated_confidence < eval.confidence && eval.calibrated_confidence > 0.5);
@@ -590,6 +615,8 @@ async fn sec01_hybrid_egress_scrubs_all_secrets_pseudonymizes_ids_and_audits_sql
     let captured = srv_state.captured.lock().await;
     assert_eq!(captured.len(), 1);
     let wire = &captured[0].raw_body;
+    let wire_sha256 = sha256_hex(wire.as_bytes());
+    assert_eq!(eval.prompt_sha256, wire_sha256);
 
     // 1. Zero secrets in captured wire body
     for forbidden in [
@@ -740,7 +767,7 @@ async fn sec01_hybrid_egress_scrubs_all_secrets_pseudonymizes_ids_and_audits_sql
             token_count,
             redaction_state,
         } => {
-            assert_eq!(request_sha256, &window.prompt_sha256);
+            assert_eq!(request_sha256, &wire_sha256);
             assert_eq!(destination_host, "localhost");
             assert!(*token_count > 0);
             assert_eq!(*redaction_state, RedactionState::PiiScrubbed);
@@ -980,7 +1007,7 @@ async fn sec01_box_image_requires_danger_zone_and_single_use_allow_once_ticket_w
         bounded_preview: None,
     };
     let mut img_req = ApprovalRequest::new(
-        "egress.hybrid_image",
+        "egress.box_image",
         json!({"artifact_id": img_manifest.artifact_id.as_str()}),
         img_manifest.artifact_id.as_str(),
         "sess-box-1",
@@ -997,7 +1024,7 @@ async fn sec01_box_image_requires_danger_zone_and_single_use_allow_once_ticket_w
             &img_req,
             ApprovalScope::AllowOnce,
             now + TimeDelta::minutes(5),
-            "analyst-bob",
+            "operator-alice",
         )
         .expect("issue AllowOnce ticket");
 
@@ -1005,7 +1032,7 @@ async fn sec01_box_image_requires_danger_zone_and_single_use_allow_once_ticket_w
         artifact: img_manifest.clone(),
         ocr_redacted_and_exif_stripped: true,
         sanitized_image_data: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_owned(),
-        instructions: "Locate suspicious terminal window in redacted screenshot".to_owned(),
+        instructions: "Inspect 10.24.0.9 on web-prod-01.internal with ghs_AbCdEfGhIjKlMnOpQrStUvWxYz012345".to_owned(),
         tenant_scope: "prod".to_owned(),
     };
 
@@ -1017,7 +1044,8 @@ async fn sec01_box_image_requires_danger_zone_and_single_use_allow_once_ticket_w
     ));
     assert_eq!(srv_state.calls.load(Ordering::SeqCst), 0);
 
-    // 2. danger_zone_images == true WITHOUT ticket or WITHOUT OCR/EXIF strip -> blocked fail-closed!
+    // 2. danger_zone_images == true WITHOUT ticket, WITHOUT OCR/EXIF strip, with ReadOnly/autonomous
+    //    ticket, with cross-artifact ticket, or with leaked image payload -> blocked fail-closed!
     let client_box = System1Client::new_with_danger_zone(
         profile,
         Some(Zeroizing::new("tok-box".to_owned())),
@@ -1044,18 +1072,109 @@ async fn sec01_box_image_requires_danger_zone_and_single_use_allow_once_ticket_w
             .await
             .is_err()
     );
+
+    // Autonomous AND ReadOnly tickets MUST both fail closed
+    let mut ro_req = ApprovalRequest::new(
+        "egress.box_image",
+        json!({"artifact_id": img_manifest.artifact_id.as_str()}),
+        img_manifest.artifact_id.as_str(),
+        "sess-box-ro",
+        BlastRadiusTier::ReadOnly,
+        "readonly",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .expect("readonly req");
+    ro_req.artifact_sha256 = Some(img_manifest.artifact_id.clone());
+    let ro_ticket = gate
+        .issue_human_ticket(
+            &ro_req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .expect("readonly ticket");
+    assert!(matches!(
+        client_box
+            .evaluate_box_image(&box_req, Some(&ro_req), Some(&ro_ticket))
+            .await,
+        Err(TriageError::PolicyViolation { .. })
+    ));
+    let auto_ticket = ApprovalTicket::issue(
+        &img_req,
+        ApprovalScope::AllowOnce,
+        now + TimeDelta::minutes(5),
+        "policy:autonomous",
+        now,
+    )
+    .expect("autonomous ticket");
+    assert!(matches!(
+        client_box
+            .evaluate_box_image(&box_req, Some(&img_req), Some(&auto_ticket))
+            .await,
+        Err(TriageError::PolicyViolation { .. })
+    ));
+
+    // Cross-artifact retargeting must fail closed
+    let other_art = ArtifactId::from_bytes(b"different-artifact-bytes");
+    let mut other_req = ApprovalRequest::new(
+        "egress.box_image",
+        json!({"artifact_id": other_art.as_str()}),
+        other_art.as_str(),
+        "sess-box-other",
+        BlastRadiusTier::HighImpact,
+        "revoke other",
+        SecurityProfile::Balanced,
+        now,
+        now + TimeDelta::minutes(5),
+    )
+    .expect("other req");
+    other_req.artifact_sha256 = Some(other_art);
+    let other_ticket = gate
+        .issue_human_ticket(
+            &other_req,
+            ApprovalScope::AllowOnce,
+            now + TimeDelta::minutes(5),
+            "operator-alice",
+        )
+        .expect("other ticket");
+    assert!(matches!(
+        client_box
+            .evaluate_box_image(&box_req, Some(&other_req), Some(&other_ticket))
+            .await,
+        Err(TriageError::Core(
+            ikshaka_core::CoreError::TicketMismatch { .. }
+        ))
+    ));
+
+    // Leaked secret inside Box payload MUST fail BEFORE consuming `allow_once_ticket`
+    let mut leaky_box = box_req.clone();
+    leaky_box.sanitized_image_data = "data:image/png;base64,AKIAIOSFODNN7EXAMPLE".to_owned();
+    assert!(matches!(
+        client_box
+            .evaluate_box_image(&leaky_box, Some(&img_req), Some(&allow_once_ticket))
+            .await,
+        Err(TriageError::PolicyViolation { .. })
+    ));
     assert_eq!(srv_state.calls.load(Ordering::SeqCst), 0);
 
-    // 3. Valid danger_zone_images == true + AllowOnce ticket + OCR/EXIF stripped -> succeeds!
+    // 3. Valid danger_zone_images == true + unconsumed AllowOnce ticket + OCR/EXIF stripped -> succeeds
+    //    and scrubs Box instructions (preserving pure data:image/png;base64,...)!
     let box_eval = client_box
         .evaluate_box_image(&box_req, Some(&img_req), Some(&allow_once_ticket))
         .await
-        .expect("approved Box image egress succeeds");
+        .expect("approved Box image egress succeeds with unconsumed ticket");
     assert_eq!(box_eval.boxes.len(), 1);
     assert!((box_eval.confidence - 0.92).abs() < 1e-6);
     assert_eq!(srv_state.calls.load(Ordering::SeqCst), 1);
 
     let captured = srv_state.captured.lock().await;
+    let box_wire = &captured[0].raw_body;
+    assert!(!box_wire.contains("10.24.0.9"));
+    assert!(!box_wire.contains("web-prod-01.internal"));
+    assert!(!box_wire.contains("ghs_AbCdEfGhIjKlMnOpQrStUvWxYz012345"));
+    assert!(box_wire.contains("data:image/png;base64,"));
     assert_eq!(
         captured[0]
             .headers
@@ -1136,10 +1255,8 @@ async fn sec01_box_image_requires_danger_zone_and_single_use_allow_once_ticket_w
 async fn sec01_unix_socket_rejects_insecure_permissions_before_connecting() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tag = &Uuid::now_v7().simple().to_string()[..8];
-    let sock_dir = PathBuf::from(format!("/tmp/ikt-{}-{tag}", std::process::id()));
-    std::fs::create_dir_all(&sock_dir).expect("create short sock dir");
-    let sock_path = sock_dir.join("s.sock");
+    let sock_dir = ShortSocketDirGuard::new("ikt");
+    let sock_path = sock_dir.path().join("s.sock");
     assert!(
         sock_path.as_os_str().len() < 50,
         "Unix socket path must stay < 50 bytes for macOS SUN_LEN: {}",
@@ -1197,5 +1314,301 @@ async fn sec01_unix_socket_rejects_insecure_permissions_before_connecting() {
     ));
 
     srv_handle.abort();
-    let _ = std::fs::remove_dir_all(&sock_dir);
+}
+
+#[tokio::test]
+async fn sec01_dns_rebinding_allowlist_and_hybrid_egress_json_escapes() {
+    // 1. Empty allowlist fails closed for ALL non-loopback HybridEdgeCloud endpoints
+    let mut hybrid_kev = System1EndpointProfile::kev_27b(
+        "hybrid-kev-empty-allowlist",
+        System1TransportConfig::HttpUrl("https://kev.example.com:8443".to_owned()),
+        "kev-27b",
+    );
+    hybrid_kev.topology = DeploymentTopology::HybridEdgeCloud;
+    hybrid_kev.requires_pii_scrubbing = true;
+    assert!(matches!(
+        hybrid_kev.validate(),
+        Err(TriageError::PolicyViolation { .. })
+    ));
+    let hybrid_kev_ws = hybrid_kev.clone().with_allowlisted_hosts(["  ", ""]);
+    assert!(matches!(
+        hybrid_kev_ws.validate(),
+        Err(TriageError::PolicyViolation { .. })
+    ));
+
+    let srv_state = CaptureServerState::new(None);
+    let (addr, ca_pem, srv_handle) = spawn_tls13_capture_server(srv_state.clone());
+
+    // 2. OnPremAirGapped resolving allowlisted domain to public IP MUST fail at connect()
+    let mut airgap_dom = System1EndpointProfile::kev_27b(
+        "airgap-rebind",
+        System1TransportConfig::HttpUrl(format!("https://intranet.internal.lan:{}", addr.port())),
+        "kev-27b",
+    )
+    .with_allowlisted_hosts(["intranet.internal.lan"])
+    .with_custom_ca_pem(ca_pem.clone());
+    airgap_dom.topology = DeploymentTopology::OnPremAirGapped;
+
+    let public_lookup: DnsLookupFn = Arc::new(|_host| {
+        Ok(vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            0,
+        )])
+    });
+    let airgap_client = System1Client::new_with_dns_lookup(
+        airgap_dom,
+        None,
+        System1DangerZone::default(),
+        Some(public_lookup),
+    )
+    .expect("construct airgap client with custom DNS resolver");
+    assert!(airgap_client.fetch_models().await.is_err());
+
+    // 3. HybridEdgeCloud resolving allowlisted domain to IMDS / RFC1918 / ULA / CGNAT / NAT64 / loopback MUST fail
+    for evil_ip in [
+        "169.254.169.254",
+        "::ffff:169.254.169.254",
+        "fd00:ec2::254",
+        "10.0.0.1",
+        "100.64.0.1",
+        "64:ff9b::1",
+        "127.0.0.1",
+    ] {
+        let parsed: IpAddr = evil_ip.parse().expect("valid test IP");
+        let cloud_prof = System1EndpointProfile::cloud_jev(
+            "cloud-rebind",
+            format!("https://api.typesafe.ai:{}", addr.port()),
+            "jev-latest",
+        )
+        .with_custom_ca_pem(ca_pem.clone());
+        let lookup: DnsLookupFn = Arc::new(move |_| Ok(vec![SocketAddr::new(parsed, 0)]));
+        let cloud_client = System1Client::new_with_dns_lookup(
+            cloud_prof,
+            None,
+            System1DangerZone::default(),
+            Some(lookup),
+        )
+        .expect("cloud client constructs");
+        assert!(
+            cloud_client.fetch_models().await.is_err(),
+            "HybridEdgeCloud DNS resolver must block `{evil_ip}`"
+        );
+    }
+
+    // 4. Loopback resolver prefers IPv4 when [::1, 127.0.0.1] returned and rejects mixed public IP
+    let local_prof = System1EndpointProfile::cloud_jev(
+        "cloud-localhost-ipv4",
+        format!("https://localhost:{}", addr.port()),
+        "jev-latest",
+    )
+    .with_custom_ca_pem(ca_pem.clone());
+    let dual_loopback: DnsLookupFn = Arc::new(|_| {
+        Ok(vec![
+            SocketAddr::new("::1".parse().unwrap(), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        ])
+    });
+    let local_client = System1Client::new_with_dns_lookup(
+        local_prof.clone(),
+        None,
+        System1DangerZone::default(),
+        Some(dual_loopback),
+    )
+    .expect("dual loopback client");
+    assert_eq!(
+        local_client.fetch_models().await.expect("connects").len(),
+        1
+    );
+
+    let mixed_loopback: DnsLookupFn = Arc::new(|_| {
+        Ok(vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 0),
+        ])
+    });
+    let mixed_client = System1Client::new_with_dns_lookup(
+        local_prof,
+        None,
+        System1DangerZone::default(),
+        Some(mixed_loopback),
+    )
+    .expect("mixed loopback client");
+    assert!(mixed_client.fetch_models().await.is_err());
+
+    // 5. JSON escape boundary smuggling in raw Hybrid SystemOneRequest MUST fail closed pre-wire
+    let mut raw_q = Questions::new();
+    raw_q.insert(
+        "q".to_owned(),
+        choice(
+            EntryType::from("pick"),
+            [("benign", None), ("insufficient", None)],
+        ),
+    );
+    for smuggled in [
+        "ok\n10.24.0.9",
+        "ok\tAKIAIOSFODNN7EXAMPLE",
+        "ok\nBearer raw-token-123456",
+        "ok\x0bBearer raw-token-123456",
+    ] {
+        let req = SystemOneRequest {
+            state: EntryType::from(smuggled),
+            questions: raw_q.clone(),
+            model: Some("jev-latest".to_owned()),
+        };
+        assert!(
+            matches!(
+                local_client.evaluate_raw_request(&req, 32, "ignored").await,
+                Err(TriageError::PolicyViolation { .. })
+            ),
+            "JSON-escaped leak `{smuggled}` must fail closed"
+        );
+    }
+    assert_eq!(srv_state.calls.load(Ordering::SeqCst), 0);
+
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn sec01_client_enforces_question_token_cap_response_limit_and_prob_validation() {
+    #[derive(Clone, Copy)]
+    enum ServerFaultMode {
+        Oversized,
+        BadSum,
+        MissingChoiceKey,
+        OutOfRangeProb,
+    }
+
+    let mode = Arc::new(std::sync::Mutex::new(ServerFaultMode::Oversized));
+    let mode_srv = mode.clone();
+    let app = Router::new().route(
+        "/v1/systemone",
+        post(move || {
+            let mode_srv = mode_srv.clone();
+            async move {
+                let current = *mode_srv.lock().expect("lock mode");
+                match current {
+                    ServerFaultMode::Oversized => {
+                        let big = "a".repeat(4 * 1024 * 1024 + 128);
+                        (StatusCode::OK, big)
+                    }
+                    ServerFaultMode::BadSum => (
+                        StatusCode::OK,
+                        json!({
+                            "model": "semif",
+                            "results": {
+                                "triage_verdict": {
+                                    "type": "choice",
+                                    "choice": "benign",
+                                    "probabilities": { "benign": 0.30, "insufficient": 0.20 }
+                                }
+                            },
+                            "usage": { "input_tokens": 10, "output_tokens": 2 }
+                        })
+                        .to_string(),
+                    ),
+                    ServerFaultMode::MissingChoiceKey => (
+                        StatusCode::OK,
+                        json!({
+                            "model": "semif",
+                            "results": {
+                                "triage_verdict": {
+                                    "type": "choice",
+                                    "choice": "unknown_label",
+                                    "probabilities": { "benign": 0.50, "insufficient": 0.50 }
+                                }
+                            },
+                            "usage": { "input_tokens": 10, "output_tokens": 2 }
+                        })
+                        .to_string(),
+                    ),
+                    ServerFaultMode::OutOfRangeProb => (
+                        StatusCode::OK,
+                        json!({
+                            "model": "semif",
+                            "results": {
+                                "triage_verdict": {
+                                    "type": "choice",
+                                    "choice": "benign",
+                                    "probabilities": { "benign": 1.50, "insufficient": -0.50 }
+                                }
+                            },
+                            "usage": { "input_tokens": 10, "output_tokens": 2 }
+                        })
+                        .to_string(),
+                    ),
+                }
+            }
+        }),
+    );
+
+    let tcp = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback test listener");
+    let port = tcp.local_addr().expect("addr").port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(tcp, app).await;
+    });
+
+    let profile = System1EndpointProfile::semif_openjev(
+        "semif-bounds",
+        System1TransportConfig::HttpUrl(format!("http://127.0.0.1:{port}")),
+        "semif",
+    )
+    .with_calibration_temperature(1.5);
+    let client = System1Client::new(profile, None).expect("semif client");
+
+    // 1. Huge question text exceeding 4,000-token budget fails BEFORE wire even if caller passes 10 tokens
+    let mut big_q = Questions::new();
+    big_q.insert(
+        "triage_verdict".to_owned(),
+        choice(
+            EntryType::from("X".repeat(13_500)),
+            [("benign", None), ("insufficient", None)],
+        ),
+    );
+    let big_req = SystemOneRequest {
+        state: EntryType::from("ok"),
+        questions: big_q,
+        model: Some("semif".to_owned()),
+    };
+    assert!(matches!(
+        client.evaluate_raw_request(&big_req, 10, "").await,
+        Err(TriageError::TokenBudgetExceeded { limit: 4_000, .. })
+    ));
+
+    let mut small_q = Questions::new();
+    small_q.insert(
+        "triage_verdict".to_owned(),
+        choice(
+            EntryType::from("pick"),
+            [("benign", None), ("insufficient", None)],
+        ),
+    );
+    let small_req = SystemOneRequest {
+        state: EntryType::from("ok"),
+        questions: small_q,
+        model: Some("semif".to_owned()),
+    };
+
+    // 2. Response > 4 MiB MUST fail closed
+    *mode.lock().expect("lock") = ServerFaultMode::Oversized;
+    assert!(matches!(
+        client.evaluate_raw_request(&small_req, 10, "").await,
+        Err(TriageError::Transport(_))
+    ));
+
+    // 3. Probability distribution not summing to ~1.0, missing choice key, or out-of-range fails closed
+    for bad_mode in [
+        ServerFaultMode::BadSum,
+        ServerFaultMode::MissingChoiceKey,
+        ServerFaultMode::OutOfRangeProb,
+    ] {
+        *mode.lock().expect("lock") = bad_mode;
+        assert!(matches!(
+            client.evaluate_raw_request(&small_req, 10, "").await,
+            Err(TriageError::InvalidResponse(_))
+        ));
+    }
+
+    srv.abort();
 }

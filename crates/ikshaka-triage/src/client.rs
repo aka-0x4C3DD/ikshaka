@@ -1,11 +1,16 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ikshaka_core::{ApprovalRequest, ApprovalTicket, ArtifactManifest, RedactionState, sha256_hex};
-use ikshaka_policy::{HybridEgressGate, PolicyApprovalGate, verify_no_residual_leaks};
+use ikshaka_policy::{
+    HybridEgressGate, PolicyApprovalGate, SecretScrubber, SessionPseudonymizer,
+    resolve_and_pin_socket_addr, verify_no_residual_leaks,
+};
 use ikshaka_storage::{AuditPayload, SqliteStore};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use rustls::crypto::CryptoProvider;
 use rustls::{ClientConfig, RootCertStore};
@@ -19,11 +24,12 @@ use systemone_core::{
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::DeploymentTopology;
 use crate::condenser::{CondensedWindow, estimate_tokens, verify_no_hybrid_egress_leaks};
 use crate::error::TriageError;
 use crate::profile::{
     System1DangerZone, System1EndpointKind, System1EndpointProfile, System1Primitive,
-    System1TransportConfig,
+    System1TransportConfig, is_blocked_ssrf_ip, is_loopback_url, is_rfc1918_or_ula, normalize_ip,
 };
 
 const TRIAGE_QUESTION_NAME: &str = "triage_verdict";
@@ -32,9 +38,120 @@ const BOX_QUESTION_NAME: &str = "region";
 const INSUFFICIENT_LABEL: &str = "insufficient";
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 15;
 const DEFAULT_HTTP_CONNECT_TIMEOUT_SECS: u64 = 5;
+const MAX_RESPONSE_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 const HEADER_DANGER_ZONE_IMAGES: &str = "typesafe-danger-zone-images";
 const HEADER_DANGER_ZONE_LONG_CTX: &str = "typesafe-danger-zone-long-context";
+
+/// Custom DNS lookup hook for deterministic DNS-rebinding and socket pinning verification.
+pub type DnsLookupFn = Arc<dyn Fn(&str) -> Result<Vec<SocketAddr>, TriageError> + Send + Sync>;
+
+#[derive(Clone)]
+struct PolicyDnsResolver {
+    topology: DeploymentTopology,
+    is_loopback_target: bool,
+    base_url: Url,
+    custom_lookup: Option<DnsLookupFn>,
+}
+
+impl PolicyDnsResolver {
+    fn new(
+        topology: DeploymentTopology,
+        base_url: Url,
+        custom_lookup: Option<DnsLookupFn>,
+    ) -> Self {
+        let is_loopback_target = is_loopback_url(&base_url);
+        Self {
+            topology,
+            is_loopback_target,
+            base_url,
+            custom_lookup,
+        }
+    }
+
+    fn resolve_and_validate(&self, addrs: &[SocketAddr]) -> Result<SocketAddr, TriageError> {
+        if addrs.is_empty() {
+            return Err(TriageError::Transport(
+                "DNS resolution returned zero addresses".to_owned(),
+            ));
+        }
+        if self.is_loopback_target {
+            for addr in addrs {
+                if !normalize_ip(addr.ip()).is_loopback() {
+                    return Err(TriageError::PolicyViolation {
+                        rule: "triage.dns_rebinding_loopback_mismatch".to_owned(),
+                        reason: format!(
+                            "loopback host resolved to non-loopback address `{}`",
+                            addr.ip()
+                        ),
+                    });
+                }
+            }
+            return Ok(addrs
+                .iter()
+                .copied()
+                .find(|addr| addr.is_ipv4())
+                .unwrap_or(addrs[0]));
+        }
+
+        match self.topology {
+            DeploymentTopology::OnPremAirGapped => {
+                for addr in addrs {
+                    let ip = addr.ip();
+                    if is_blocked_ssrf_ip(ip)
+                        || normalize_ip(ip).is_loopback()
+                        || !is_rfc1918_or_ula(ip)
+                    {
+                        return Err(TriageError::PolicyViolation {
+                            rule: "triage.dns_rebinding_airgap_denied".to_owned(),
+                            reason: format!(
+                                "OnPremAirGapped forbids DNS resolution to non-RFC1918/non-ULA or blocked IP `{ip}`"
+                            ),
+                        });
+                    }
+                }
+                Ok(addrs[0])
+            }
+            DeploymentTopology::HybridEdgeCloud => {
+                for addr in addrs {
+                    let ip = addr.ip();
+                    if is_blocked_ssrf_ip(ip)
+                        || normalize_ip(ip).is_loopback()
+                        || is_rfc1918_or_ula(ip)
+                    {
+                        return Err(TriageError::PolicyViolation {
+                            rule: "triage.dns_rebinding_hybrid_denied".to_owned(),
+                            reason: format!(
+                                "HybridEdgeCloud forbids DNS resolution to internal/SSRF IP `{ip}`"
+                            ),
+                        });
+                    }
+                }
+                Ok(resolve_and_pin_socket_addr(&self.base_url, addrs)?)
+            }
+        }
+    }
+}
+
+impl Resolve for PolicyDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let this = self.clone();
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs = if let Some(lookup) = &this.custom_lookup {
+                lookup(&host)?
+            } else {
+                tokio::net::lookup_host((host.as_str(), 0))
+                    .await
+                    .map_err(|e| TriageError::Transport(format!("DNS lookup `{host}`: {e}")))?
+                    .collect()
+            };
+            let pinned = this.resolve_and_validate(&addrs)?;
+            let iter: Addrs = Box::new(std::iter::once(pinned));
+            Ok(iter)
+        })
+    }
+}
 
 /// Validated, optionally temperature-calibrated result decoded from `POST /v1/systemone`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -131,6 +248,17 @@ impl System1Client {
         bearer_token: Option<Zeroizing<String>>,
         danger_zone: System1DangerZone,
     ) -> Result<Self, TriageError> {
+        Self::new_with_dns_lookup(profile, bearer_token, danger_zone, None)
+    }
+
+    /// Constructs a validated `System1Client` with explicit danger-zone opt-ins and an
+    /// optional DNS lookup hook routed through `PolicyDnsResolver`.
+    pub fn new_with_dns_lookup(
+        profile: System1EndpointProfile,
+        bearer_token: Option<Zeroizing<String>>,
+        danger_zone: System1DangerZone,
+        dns_lookup: Option<DnsLookupFn>,
+    ) -> Result<Self, TriageError> {
         profile.validate_with_danger_zone(danger_zone)?;
 
         let provider = ensure_ring_crypto_provider();
@@ -158,18 +286,20 @@ impl System1Client {
                     let path = format!("{}/", u.path().trim_end_matches('/'));
                     u.set_path(&path);
                 }
-                (builder, u)
+                let resolver = PolicyDnsResolver::new(profile.topology, u.clone(), dns_lookup);
+                (builder.dns_resolver(Arc::new(resolver)), u)
             }
             System1TransportConfig::UnixSocket(path) => {
                 #[cfg(unix)]
                 {
+                    let _ = dns_lookup;
                     verify_unix_socket_mode(path)?;
                     let u = Url::parse("http://localhost/").expect("static UDS base URL");
                     (builder.unix_socket(path.as_path()), u)
                 }
                 #[cfg(not(unix))]
                 {
-                    let _ = (builder, path);
+                    let _ = (builder, path, dns_lookup);
                     return Err(TriageError::Transport(
                         "UnixSocket transport is only supported on Unix platforms".to_owned(),
                     ));
@@ -248,10 +378,7 @@ impl System1Client {
             .await
             .map_err(|e| TriageError::Transport(format!("GET /v1/models failed: {e}")))?;
         let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| TriageError::Transport(format!("read /v1/models body: {e}")))?;
+        let text = read_bounded_response_text(resp, "/v1/models").await?;
         if !(200..300).contains(&status) {
             return Err(TriageError::remote_status_capped(status, &text));
         }
@@ -372,7 +499,7 @@ impl System1Client {
         &self,
         request: &SystemOneRequest,
         estimated_tokens: usize,
-        prompt_sha256: &str,
+        _prompt_sha256: &str,
     ) -> Result<System1Evaluation, TriageError> {
         self.check_transport_ready()?;
         if request.questions.is_empty() {
@@ -381,11 +508,8 @@ impl System1Client {
                 reason: "SystemOneRequest must contain at least one question".to_owned(),
             });
         }
-        let state_str = match &request.state {
-            serde_json::Value::String(s) => s.clone(),
-            other => serde_json::to_string(other)?,
-        };
-        let effective_tokens = estimated_tokens.max(estimate_tokens(&state_str));
+        let body_json = serde_json::to_string(request)?;
+        let effective_tokens = estimated_tokens.max(estimate_tokens(&body_json));
 
         for question in request.questions.values() {
             match question {
@@ -419,17 +543,12 @@ impl System1Client {
             }
         }
 
-        let body_json = serde_json::to_string(request)?;
         if self.profile.must_scrub_pii() {
             verify_no_residual_leaks(&body_json)?;
             verify_no_hybrid_egress_leaks(&body_json)?;
         }
 
-        let audit_sha = if prompt_sha256.trim().is_empty() {
-            sha256_hex(body_json.as_bytes())
-        } else {
-            prompt_sha256.to_owned()
-        };
+        let audit_sha = sha256_hex(body_json.as_bytes());
         self.record_hybrid_audit(&audit_sha, effective_tokens)?;
 
         let (status, request_id, resp_body) = self.post_systemone_json(body_json, false).await?;
@@ -464,16 +583,6 @@ impl System1Client {
             });
         }
 
-        let est_tokens = estimate_tokens(&request.instructions)
-            .saturating_add(estimate_tokens(&request.sanitized_image_data));
-        self.profile
-            .validate_request_capabilities_with_danger_zone(
-                System1Primitive::Box,
-                0,
-                est_tokens,
-                self.danger_zone,
-            )?;
-
         let owned_gate;
         let gate: &HybridEgressGate = if let Some(hg) = &self.hybrid_gate {
             hg
@@ -489,28 +598,57 @@ impl System1Client {
             });
         };
 
+        let (scrubbed_instructions, scrubbed_image_data) = if self.profile.must_scrub_pii() {
+            let scrubber = SecretScrubber::default();
+            let mut pseudo = SessionPseudonymizer::new()?;
+            let (instr, _) = scrubber.scrub_with_pseudonymizer(&request.instructions, &mut pseudo);
+            let img = if is_pure_base64_image_data_uri(&request.sanitized_image_data) {
+                request.sanitized_image_data.clone()
+            } else {
+                scrubber
+                    .scrub_with_pseudonymizer(&request.sanitized_image_data, &mut pseudo)
+                    .0
+            };
+            (instr, img)
+        } else {
+            (
+                request.instructions.clone(),
+                request.sanitized_image_data.clone(),
+            )
+        };
+
+        let payload = serde_json::json!({
+            "model": self.profile.model_id,
+            "state": scrubbed_image_data,
+            "questions": {
+                BOX_QUESTION_NAME: {
+                    "type": "box",
+                    "instructions": scrubbed_instructions,
+                }
+            }
+        });
+        let body_json = serde_json::to_string(&payload)?;
+        let est_tokens = estimate_tokens(&body_json);
+        self.profile
+            .validate_request_capabilities_with_danger_zone(
+                System1Primitive::Box,
+                0,
+                est_tokens,
+                self.danger_zone,
+            )?;
+
+        // Run body leak checks BEFORE consuming single-use AllowOnce approval ticket.
+        verify_no_residual_leaks(&body_json)?;
+        if self.profile.must_scrub_pii() {
+            verify_no_hybrid_egress_leaks(&body_json)?;
+        }
+
         gate.validate_hybrid_artifact_egress(
             &request.artifact,
             approval_request,
             approval_ticket,
             request.ocr_redacted_and_exif_stripped,
         )?;
-
-        let payload = serde_json::json!({
-            "model": self.profile.model_id,
-            "state": request.sanitized_image_data,
-            "questions": {
-                BOX_QUESTION_NAME: {
-                    "type": "box",
-                    "instructions": request.instructions,
-                }
-            }
-        });
-        let body_json = serde_json::to_string(&payload)?;
-        verify_no_residual_leaks(&body_json)?;
-        if self.profile.must_scrub_pii() {
-            verify_no_hybrid_egress_leaks(&body_json)?;
-        }
 
         let prompt_sha256 = sha256_hex(body_json.as_bytes());
         self.record_hybrid_audit(&prompt_sha256, est_tokens)?;
@@ -551,10 +689,7 @@ impl System1Client {
             .get("x-typesafe-request-id")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| TriageError::Transport(format!("read /v1/systemone body: {e}")))?;
+        let body = read_bounded_response_text(resp, "/v1/systemone").await?;
         Ok((status, request_id, body))
     }
 
@@ -660,13 +795,7 @@ fn verify_unix_socket_mode(path: &std::path::Path) -> Result<(), TriageError> {
             ),
         });
     }
-    let meta = std::fs::metadata(path).map_err(|e| {
-        TriageError::Transport(format!(
-            "failed to stat Unix socket `{}`: {e}",
-            path.display()
-        ))
-    })?;
-    let mode = meta.permissions().mode() & 0o777;
+    let mode = link_meta.permissions().mode() & 0o777;
     if mode != 0o600 {
         return Err(TriageError::PolicyViolation {
             rule: "triage.uds_insecure_mode".to_owned(),
@@ -677,6 +806,58 @@ fn verify_unix_socket_mode(path: &std::path::Path) -> Result<(), TriageError> {
         });
     }
     Ok(())
+}
+
+async fn read_bounded_response_text(
+    mut resp: reqwest::Response,
+    label: &str,
+) -> Result<String, TriageError> {
+    if let Some(len) = resp.content_length()
+        && len > MAX_RESPONSE_BODY_BYTES as u64
+    {
+        return Err(TriageError::Transport(format!(
+            "{label} response Content-Length {len} exceeds {} byte limit",
+            MAX_RESPONSE_BODY_BYTES
+        )));
+    }
+    let mut buf = Vec::with_capacity(
+        usize::try_from(resp.content_length().unwrap_or(0))
+            .unwrap_or(0)
+            .min(MAX_RESPONSE_BODY_BYTES),
+    );
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| TriageError::Transport(format!("read {label} body chunk: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY_BYTES {
+            return Err(TriageError::Transport(format!(
+                "{label} response body exceeded {} byte limit",
+                MAX_RESPONSE_BODY_BYTES
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf)
+        .map_err(|e| TriageError::InvalidResponse(format!("{label} body is invalid UTF-8: {e}")))
+}
+
+fn is_pure_base64_image_data_uri(value: &str) -> bool {
+    let trimmed = value.trim();
+    let Some(rest) = trimmed.strip_prefix("data:image/") else {
+        return false;
+    };
+    let Some((subtype, b64)) = rest.split_once(";base64,") else {
+        return false;
+    };
+    !subtype.is_empty()
+        && subtype
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        && !b64.is_empty()
+        && b64
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
 fn ensure_ring_crypto_provider() -> Arc<CryptoProvider> {
@@ -751,14 +932,25 @@ fn decode_systemone_result(
                     "choice answer missing probability map".to_owned(),
                 ));
             }
+            if !choice_resp.probabilities.contains_key(&choice_resp.choice) {
+                return Err(TriageError::InvalidResponse(format!(
+                    "choice answer selected label `{}` missing from probabilities",
+                    choice_resp.choice
+                )));
+            }
             let calibrated_probs = apply_temperature_scaling(
                 &choice_resp.probabilities,
                 profile.calibration_temperature,
-            );
+            )?;
             let calibrated_conf = calibrated_probs
                 .get(&choice_resp.choice)
                 .copied()
-                .unwrap_or(choice_resp.confidence)
+                .ok_or_else(|| {
+                    TriageError::InvalidResponse(format!(
+                        "calibrated probability map missing selected label `{}`",
+                        choice_resp.choice
+                    ))
+                })?
                 .clamp(0.0, 1.0);
             let used_insufficient_fallback = choice_resp.choice == INSUFFICIENT_LABEL;
             Ok(System1Evaluation {
@@ -781,7 +973,7 @@ fn decode_systemone_result(
             raw_probs.insert("true".to_owned(), nr.noul);
             raw_probs.insert("false".to_owned(), (1.0 - nr.noul).clamp(0.0, 1.0));
             let calibrated_probs =
-                apply_temperature_scaling(&raw_probs, profile.calibration_temperature);
+                apply_temperature_scaling(&raw_probs, profile.calibration_temperature)?;
             let p_true = calibrated_probs.get("true").copied().unwrap_or(nr.noul);
             let p_false = calibrated_probs
                 .get("false")
@@ -815,7 +1007,7 @@ fn decode_systemone_result(
         }
         Answer::Score(sr) => {
             let calibrated_probs =
-                apply_temperature_scaling(&sr.probabilities, profile.calibration_temperature);
+                apply_temperature_scaling(&sr.probabilities, profile.calibration_temperature)?;
             let calibrated_conf = calibrated_probs
                 .values()
                 .copied()
@@ -947,8 +1139,12 @@ fn validate_answer_floats(name: &str, answer: &Answer) -> Result<(), TriageError
         Answer::Noul(nr) => validate_unit_prob(&format!("{name}.noul"), nr.noul),
         Answer::Choice(cr) => {
             validate_unit_prob(&format!("{name}.confidence"), cr.confidence)?;
-            for (k, &v) in &cr.probabilities {
-                validate_unit_prob(&format!("{name}.probabilities.{k}"), v)?;
+            validate_probability_distribution(name, &cr.probabilities)?;
+            if !cr.probabilities.is_empty() && !cr.probabilities.contains_key(&cr.choice) {
+                return Err(TriageError::InvalidResponse(format!(
+                    "choice `{name}` selected label `{}` missing from probabilities",
+                    cr.choice
+                )));
             }
             Ok(())
         }
@@ -960,12 +1156,27 @@ fn validate_answer_floats(name: &str, answer: &Answer) -> Result<(), TriageError
                 )));
             }
             validate_unit_prob(&format!("{name}.confidence"), sr.confidence)?;
-            for (k, &v) in &sr.probabilities {
-                validate_unit_prob(&format!("{name}.probabilities.{k}"), v)?;
-            }
-            Ok(())
+            validate_probability_distribution(name, &sr.probabilities)
         }
     }
+}
+
+fn validate_probability_distribution(
+    name: &str,
+    probs: &BTreeMap<String, f64>,
+) -> Result<(), TriageError> {
+    for (k, &v) in probs {
+        validate_unit_prob(&format!("{name}.probabilities.{k}"), v)?;
+    }
+    if !probs.is_empty() {
+        let sum: f64 = probs.values().copied().sum();
+        if !sum.is_finite() || !(0.98..=1.02).contains(&sum) {
+            return Err(TriageError::InvalidResponse(format!(
+                "probability distribution `{name}.probabilities` sum {sum} must be within 0.98..=1.02"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_unit_prob(field: &str, value: f64) -> Result<(), TriageError> {
@@ -980,12 +1191,13 @@ fn validate_unit_prob(field: &str, value: f64) -> Result<(), TriageError> {
 fn apply_temperature_scaling(
     probs: &BTreeMap<String, f64>,
     temperature: Option<f64>,
-) -> BTreeMap<String, f64> {
+) -> Result<BTreeMap<String, f64>, TriageError> {
+    validate_probability_distribution("response", probs)?;
     let Some(temp) = temperature.filter(|t| t.is_finite() && *t > 0.0) else {
-        return probs.clone();
+        return Ok(probs.clone());
     };
     if probs.is_empty() {
-        return probs.clone();
+        return Ok(probs.clone());
     }
     let inv_t = 1.0 / temp;
     let mut scaled = BTreeMap::new();
@@ -993,14 +1205,53 @@ fn apply_temperature_scaling(
     for (k, &p) in probs {
         let clamped = p.max(1e-12);
         let s = clamped.powf(inv_t);
+        if !s.is_finite() {
+            return Err(TriageError::InvalidResponse(format!(
+                "calibrated probability for `{k}` became non-finite"
+            )));
+        }
         total += s;
         scaled.insert(k.clone(), s);
     }
     if total <= 0.0 || !total.is_finite() {
-        return probs.clone();
+        return Err(TriageError::InvalidResponse(format!(
+            "temperature scaling normalization failed with total={total}"
+        )));
     }
     for v in scaled.values_mut() {
         *v = (*v / total).clamp(0.0, 1.0);
     }
-    scaled
+    validate_probability_distribution("calibrated", &scaled)?;
+    Ok(scaled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temperature_scaling_fails_closed_on_nan_or_bad_sum() {
+        let mut nan_probs = BTreeMap::new();
+        nan_probs.insert("benign".to_owned(), f64::NAN);
+        nan_probs.insert("insufficient".to_owned(), 0.5);
+        assert!(matches!(
+            apply_temperature_scaling(&nan_probs, Some(1.5)),
+            Err(TriageError::InvalidResponse(_))
+        ));
+
+        let mut inf_probs = BTreeMap::new();
+        inf_probs.insert("benign".to_owned(), f64::INFINITY);
+        assert!(matches!(
+            apply_temperature_scaling(&inf_probs, Some(1.5)),
+            Err(TriageError::InvalidResponse(_))
+        ));
+
+        let mut zero_probs = BTreeMap::new();
+        zero_probs.insert("benign".to_owned(), 0.0);
+        zero_probs.insert("insufficient".to_owned(), 0.0);
+        assert!(matches!(
+            apply_temperature_scaling(&zero_probs, Some(1.5)),
+            Err(TriageError::InvalidResponse(_))
+        ));
+    }
 }

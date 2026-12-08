@@ -491,12 +491,14 @@ impl System1EndpointProfile {
                                         .to_owned(),
                                 });
                             }
-                            if self.kind == System1EndpointKind::CloudJev
-                                && self.allowlisted_hosts.is_empty()
+                            if self
+                                .allowlisted_hosts
+                                .iter()
+                                .all(|h| normalize_host(h).is_empty())
                             {
                                 return Err(TriageError::PolicyViolation {
-                                    rule: "triage.cloud_allowlist_required".to_owned(),
-                                    reason: "CloudJev requires non-empty allowlisted_hosts"
+                                    rule: "triage.hybrid_allowlist_required".to_owned(),
+                                    reason: "non-loopback HybridEdgeCloud endpoint requires non-empty allowlisted_hosts"
                                         .to_owned(),
                                 });
                             }
@@ -598,7 +600,7 @@ impl System1EndpointProfile {
     }
 }
 
-fn normalize_host(raw: &str) -> String {
+pub(crate) fn normalize_host(raw: &str) -> String {
     raw.trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
@@ -650,7 +652,7 @@ fn host_matches_allowlist(host: &str, allowlisted_hosts: &[String]) -> bool {
     })
 }
 
-fn normalize_ip(ip: IpAddr) -> IpAddr {
+pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => IpAddr::V4(v4),
@@ -660,7 +662,7 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn is_rfc1918_or_ula(ip: IpAddr) -> bool {
+pub(crate) fn is_rfc1918_or_ula(ip: IpAddr) -> bool {
     match normalize_ip(ip) {
         IpAddr::V4(v4) => {
             let n = u32::from(v4);
@@ -684,7 +686,7 @@ fn is_internal_lan_hostname(host: &str) -> bool {
             .any(|suffix| host.len() > suffix.len() && host.ends_with(suffix))
 }
 
-fn is_loopback_url(url: &Url) -> bool {
+pub(crate) fn is_loopback_url(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
         Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
@@ -693,7 +695,7 @@ fn is_loopback_url(url: &Url) -> bool {
     }
 }
 
-fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_ssrf_ipv4(v4),
         IpAddr::V6(v6) => {

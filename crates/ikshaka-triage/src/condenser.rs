@@ -25,15 +25,16 @@ const INTERNAL_HOST_SUFFIXES: &[&str] = &[
     ".private",
 ];
 
-/// Conservative upper-bound token estimator (`~3 chars / token + framing margin`) so Stage 1
-/// requests never exceed fail-closed endpoint limits (`<=4k` SemIf, `<=6k` Kev<=9B, `<=48k` 27B/Jev).
+/// Conservative upper-bound token estimator (`max(bytes/3, chars/2, words) + framing margin`)
+/// so Stage 1 requests never exceed fail-closed endpoint limits (`<=4k` SemIf, `<=6k` Kev<=9B, `<=48k` 27B/Jev).
 pub fn estimate_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
-    let char_est = text.chars().count().div_ceil(3);
+    let byte_est = text.len().div_ceil(3);
+    let char_est = text.chars().count().div_ceil(2);
     let word_est = text.split_whitespace().count();
-    char_est.max(word_est) + 24
+    byte_est.max(char_est).max(word_est) + 24
 }
 
 /// Condensed, XML-framed, optionally PII-scrubbed Stage 1 graph + telemetry payload ready
@@ -287,6 +288,33 @@ impl WindowCondenser {
     }
 }
 
+fn count_preceding_backslashes(bytes: &[u8], idx: usize) -> usize {
+    let mut count = 0usize;
+    let mut i = idx;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        count += 1;
+        i -= 1;
+    }
+    count
+}
+
+fn is_json_escape_boundary(bytes: &[u8], pos: usize) -> bool {
+    if pos >= 2
+        && matches!(bytes[pos - 1], b'n' | b'r' | b't' | b'b' | b'f')
+        && !count_preceding_backslashes(bytes, pos - 1).is_multiple_of(2)
+    {
+        return true;
+    }
+    pos >= 6
+        && bytes[pos - 5] == b'u'
+        && bytes[pos - 4..pos].iter().all(|b| b.is_ascii_hexdigit())
+        && !count_preceding_backslashes(bytes, pos - 5).is_multiple_of(2)
+}
+
+fn has_json_escape_token_boundary(bytes: &[u8], pos: usize) -> bool {
+    pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric() || is_json_escape_boundary(bytes, pos)
+}
+
 /// Checks serialized Hybrid egress payloads for non-redacted auth headers, URL userinfo,
 /// or internal hostnames that must never leave an on-prem enclave.
 pub(crate) fn verify_no_hybrid_egress_leaks(payload: &str) -> Result<(), TriageError> {
@@ -298,11 +326,7 @@ pub(crate) fn verify_no_hybrid_egress_leaks(payload: &str) -> Result<(), TriageE
         for kw in [
             "Bearer ", "bearer ", "BEARER ", "Basic ", "basic ", "BASIC ",
         ] {
-            if payload[i..].starts_with(kw)
-                && (i == 0
-                    || bytes[i - 1].is_ascii_whitespace()
-                    || matches!(bytes[i - 1], b':' | b'"' | b'\'' | b'=' | b'\\'))
-            {
+            if payload[i..].starts_with(kw) && has_json_escape_token_boundary(bytes, i) {
                 let after = &payload[i + kw.len()..];
                 if !after.is_empty() && !after.starts_with("[REDACTED:") {
                     return Err(TriageError::PolicyViolation {
