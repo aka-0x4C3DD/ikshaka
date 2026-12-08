@@ -1145,6 +1145,7 @@ fn stg2_01_mcp_wire_systemone_chatboard_sandbox_proxy_extensions_firewall_pool()
         // 3. Scratch root (`read_scratch_file` O_NOFOLLOW + symlink escape block).
         let scratch_root = tmp.path().join("scratch");
         fs::create_dir_all(&scratch_root).expect("mkdir scratch");
+        let scratch_root = fs::canonicalize(&scratch_root).expect("canonicalize scratch");
         fs::write(scratch_root.join("clean.txt"), b"safe-scratch-notes").expect("write clean");
         let outside_secret = tmp.path().join("host_secret.txt");
         fs::write(&outside_secret, b"TOP_SECRET_HOST_KEY").expect("write outside");
