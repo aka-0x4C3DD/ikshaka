@@ -35,13 +35,15 @@ impl Default for GraphWindowConfig {
     }
 }
 
+const MAX_WINDOW_SECS: u64 = 3_153_600_000; // 100 years; keeps chrono::TimeDelta arithmetic overflow-free
+
 impl GraphWindowConfig {
     /// Validates window bounds and anomaly thresholds, failing closed on invalid parameters.
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.window_secs == 0 {
+        if self.window_secs == 0 || self.window_secs > MAX_WINDOW_SECS {
             return Err(CoreError::Validation {
                 field: "window_secs".to_owned(),
-                reason: "must be greater than zero".to_owned(),
+                reason: format!("must be within 1..={MAX_WINDOW_SECS}"),
             });
         }
         if self.max_nodes == 0 {
