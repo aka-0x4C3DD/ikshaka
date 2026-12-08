@@ -18,11 +18,19 @@ use crate::local::SandboxOutput;
 const POST_KILL_DRAIN_MS: u64 = 50;
 
 pub(crate) fn spawn_sandbox_command(
-    mut cmd: Command,
+    cmd: Command,
     runtime_name: &str,
 ) -> Result<Child, SandboxError> {
+    spawn_with_stdin(cmd, runtime_name, std::process::Stdio::piped())
+}
+
+fn spawn_with_stdin(
+    mut cmd: Command,
+    runtime_name: &str,
+    stdin_cfg: std::process::Stdio,
+) -> Result<Child, SandboxError> {
     cmd.kill_on_drop(true)
-        .stdin(std::process::Stdio::piped())
+        .stdin(stdin_cfg)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
@@ -50,8 +58,7 @@ pub(crate) async fn execute_piped_oneshot(
         return Err(SandboxError::Core(CoreError::KillSwitchActive));
     }
 
-    let mut child = spawn_sandbox_command(cmd, runtime_name)?;
-    drop(child.stdin.take());
+    let mut child = spawn_with_stdin(cmd, runtime_name, std::process::Stdio::null())?;
 
     let shared_used = Arc::new(AtomicUsize::new(0));
     let stdout_task = tokio::spawn(read_bounded_stream(

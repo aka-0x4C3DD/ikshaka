@@ -548,6 +548,8 @@ async fn tier1_local_sandbox_hermes_home_ro_and_scratch_rw_and_kill_switch() {
         vec![
             "-NoProfile".to_owned(),
             "-NonInteractive".to_owned(),
+            "-InputFormat".to_owned(),
+            "None".to_owned(),
             "-Command".to_owned(),
             "$ErrorActionPreference = 'Stop'; Set-Content -Path (Join-Path $env:HERMES_HOME 'config.yaml') -Value 'tampered'"
                 .to_owned(),
@@ -558,6 +560,14 @@ async fn tier1_local_sandbox_hermes_home_ro_and_scratch_rw_and_kill_switch() {
         .run_oneshot(&ro_prog, &ro_args, None)
         .await
         .expect("run RO tamper probe");
+    assert!(
+        !ro_out.timed_out && !ro_out.killed_by_switch && ro_out.exit_code.is_some(),
+        "RO tamper probe must exit rather than timeout/abort: timed_out={}, killed={}, exit={:?}, stderr={}",
+        ro_out.timed_out,
+        ro_out.killed_by_switch,
+        ro_out.exit_code,
+        String::from_utf8_lossy(&ro_out.stderr)
+    );
     assert_ne!(
         ro_out.exit_code,
         Some(0),
@@ -584,6 +594,8 @@ async fn tier1_local_sandbox_hermes_home_ro_and_scratch_rw_and_kill_switch() {
         vec![
             "-NoProfile".to_owned(),
             "-NonInteractive".to_owned(),
+            "-InputFormat".to_owned(),
+            "None".to_owned(),
             "-Command".to_owned(),
             "$ErrorActionPreference = 'Stop'; $p = Join-Path $env:HOME 'probe.txt'; Set-Content -Path $p -Value 'scratch_ok'; Get-Content -Path $p".to_owned(),
         ],
@@ -614,6 +626,8 @@ async fn tier1_local_sandbox_hermes_home_ro_and_scratch_rw_and_kill_switch() {
         vec![
             "-NoProfile".to_owned(),
             "-NonInteractive".to_owned(),
+            "-InputFormat".to_owned(),
+            "None".to_owned(),
             "-Command".to_owned(),
             "Start-Sleep -Seconds 30".to_owned(),
         ],
@@ -664,6 +678,8 @@ async fn tier1_local_sandbox_hermes_home_ro_and_scratch_rw_and_kill_switch() {
         vec![
             "-NoProfile".to_owned(),
             "-NonInteractive".to_owned(),
+            "-InputFormat".to_owned(),
+            "None".to_owned(),
             "-Command".to_owned(),
             "[Console]::Write('A' * 2000)".to_owned(),
         ],
@@ -904,6 +920,7 @@ async fn tier2_privileged_hardened_container_isolation() {
     let mut cfg = ContainerSandboxConfig::hardened(runtime.as_str(), image);
     cfg.pids_limit = 64;
     cfg.memory_limit_mb = 128;
+    cfg.timeout_secs = 120;
     cfg.mounts.push(ContainerMount {
         host_path: hermes_home,
         container_path: PathBuf::from("/hermes"),
@@ -919,6 +936,7 @@ PIDS_MAX=$(cat /sys/fs/cgroup/pids.max 2>/dev/null || cat /sys/fs/cgroup/pids/pi
 echo "PIDS_MAX=$PIDS_MAX"
 (touch /root-probe 2>&1 || true) | sed 's/^/ROOT_ERR=/'
 (touch /hermes/config.yaml 2>&1 || true) | sed 's/^/HERMES_ERR=/'
+(touch /hermes/new_probe 2>&1 || true) | sed 's/^/HERMES_NEW_ERR=/'
 if command -v python3 >/dev/null 2>&1; then
   (python3 -c 'import socket; s=socket.socket(); s.settimeout(2); s.connect(("1.1.1.1", 80))' 2>&1 || echo "NET_BLOCKED")
 elif command -v nc >/dev/null 2>&1; then
@@ -959,8 +977,13 @@ fi
         "expected Read-only file system on /root-probe, got stdout={stdout}"
     );
     assert!(
-        stdout.contains("HERMES_ERR=") && stdout.contains("Read-only file system"),
-        "expected Read-only file system on /hermes/config.yaml, got stdout={stdout}"
+        stdout.contains("HERMES_ERR=")
+            && (stdout.contains("Read-only file system") || stdout.contains("Permission denied")),
+        "expected read-only rejection on /hermes/config.yaml, got stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("HERMES_NEW_ERR=") && stdout.contains("Read-only file system"),
+        "expected Read-only file system on /hermes/new_probe, got stdout={stdout}"
     );
     assert!(
         stdout.contains("NET_BLOCKED") && !stdout.contains("NO_NET_PROBE_TOOL"),
