@@ -551,6 +551,15 @@ fn stg2_01_local_sandbox_acp_permission_governance_and_kill_switch() -> TestBoxF
         let scratch_dir = tmp.path().join("scratch");
         fs::create_dir_all(&hermes_home).expect("create hermes");
         fs::create_dir_all(&scratch_dir).expect("create scratch");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).expect("chmod tmp");
+            fs::set_permissions(&hermes_home, fs::Permissions::from_mode(0o755))
+                .expect("chmod hermes");
+            fs::set_permissions(&scratch_dir, fs::Permissions::from_mode(0o777))
+                .expect("chmod scratch");
+        }
 
         let sqlite = Arc::new(SqliteStore::open(tmp.path().join("ikshaka.db")).expect("sqlite"));
         let vault: Arc<dyn ArtifactVault> = Arc::new(
@@ -683,37 +692,10 @@ fn stg2_01_local_sandbox_acp_permission_governance_and_kill_switch() -> TestBoxF
         session.terminate().await.expect("terminate first session");
 
         // Open fresh session to exercise concrete `authorize_ticket` on `AcpPersistentSession`.
-        let cfg2 = ikshaka_investigate::AcpSessionConfig::new(
-            "sess-local-acp-2",
-            AgentTransportMode::LocalSandbox,
-            if cfg!(target_os = "linux") {
-                PathBuf::from("/scratch")
-            } else {
-                runner.config().scratch_dir.clone()
-            },
-            Arc::clone(&gate),
-            Arc::clone(&kill_switch),
-            Arc::clone(&vault),
-        )
-        .expect("cfg2")
-        .with_audit_store(Arc::clone(&sqlite))
-        .with_prompt_timeout(Duration::from_secs(10));
-        let mut child2 = runner
-            .spawn_piped_child(
-                &std::env::current_exe().expect("exe"),
-                &["--acp-stdio-mode=perm_suite".to_owned()],
-            )
-            .expect("spawn sandbox child2");
-        let stdout2 = child2.stdout.take().expect("stdout2");
-        let stdin2 = child2.stdin.take().expect("stdin2");
-        let sess2 = ikshaka_investigate::transport::open_acp_session_with_streams(
-            cfg2,
-            stdout2,
-            stdin2,
-            Some(child2),
-        )
-        .await
-        .expect("open sess2");
+        let sess2 = transport
+            .open_persistent_session("sess-local-acp-2")
+            .await
+            .expect("open sess2");
 
         let now = Utc::now();
         let edit_req = ApprovalRequest::new(
