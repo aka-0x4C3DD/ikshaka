@@ -80,6 +80,6 @@ At the start of every new task, match every applicable row below and open its fi
 
 ## 2.4 Status
 
-**Phase 0 `DONE @ 95e20c9`; Phase 1 `DONE @ 948b32f`; Phase 2 (`feat/phase-2-detect`: `ikshaka-graph` + `ikshaka-triage`) `IN_PROGRESS`:** `M1–M7` planning complete (`main @ a46121c`); Phase 0 foundation (`ikshaka-core`, `ikshaka-bus`, `ikshaka-storage`, `ikshaka-policy`) and Phase 1 (`ikshaka-ingest`) verified and signed off; Phase 2 (`ikshaka-graph` + `ikshaka-triage`) active ([`CLAUDE.md`](CLAUDE.md) loads this file via `@AGENTS.md`).
-Phases `3–7` remain queued pending Phase 2 `/swarm` completion and `/teamwork` audit sign-off.
+**Phase 0 `DONE @ 95e20c9`; Phase 1 `DONE @ 948b32f`; Phase 2 `DONE @ bd6f613`; Phase 3 (`feat/phase-3-investigate`: `ikshaka-sandbox`, `ikshaka-extensions`, `ikshaka-chatboard`, `ikshaka-investigate`) `IN_PROGRESS`:** `M1–M7` planning complete (`main @ a46121c`); Phase 0 foundation (`ikshaka-core`, `ikshaka-bus`, `ikshaka-storage`, `ikshaka-policy`), Phase 1 (`ikshaka-ingest`), and Phase 2 (`ikshaka-graph`, `ikshaka-triage`) verified and signed off; Phase 3 (`ikshaka-sandbox`, `ikshaka-extensions`, `ikshaka-chatboard`, `ikshaka-investigate`) active ([`CLAUDE.md`](CLAUDE.md) loads this file via `@AGENTS.md`).
+Phases `4–7` remain queued pending Phase 3 `/swarm` completion and `/teamwork` audit sign-off.
 Full milestone status and chronological run history: [`docs/plan.md`](docs/plan.md) · [`docs/journal.md`](docs/journal.md).

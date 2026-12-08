@@ -8,6 +8,10 @@ members = [
   "crates/ikshaka-ingest",
   "crates/ikshaka-graph",
   "crates/ikshaka-triage",
+  "crates/ikshaka-sandbox",
+  "crates/ikshaka-extensions",
+  "crates/ikshaka-chatboard",
+  "crates/ikshaka-investigate",
 ]
 
 [workspace.package]
@@ -25,6 +29,10 @@ ikshaka-policy = { path = "crates/ikshaka-policy" }
 ikshaka-ingest = { path = "crates/ikshaka-ingest" }
 ikshaka-graph = { path = "crates/ikshaka-graph" }
 ikshaka-triage = { path = "crates/ikshaka-triage" }
+ikshaka-sandbox = { path = "crates/ikshaka-sandbox" }
+ikshaka-extensions = { path = "crates/ikshaka-extensions" }
+ikshaka-chatboard = { path = "crates/ikshaka-chatboard" }
+ikshaka-investigate = { path = "crates/ikshaka-investigate" }
 
 tokio = { version = "1.54.1", features = ["sync", "rt", "macros", "time", "fs", "io-util"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -77,6 +85,14 @@ petgraph = "0.8.3"
 systemone-core = "0.2.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "charset", "http2"] }
 webpki-roots = "1.0.12"
+
+# Stage 2 sandbox, extensions, chatboard & BYO Hermes ACP/MCP pins (Phase 3)
+agent-client-protocol = "5.7.0"
+agent-client-protocol-schema = "1.23.1"
+rmcp = { version = "3.12.1", default-features = false, features = ["base64", "chrono", "macros", "server", "client", "transport-io"] }
+feed-rs = "3.1.0"
+tokio-util = { version = "0.7.20", features = ["compat", "codec"] }
+schemars = "1.2.3"
 
 [workspace.lints.cargo]
 unused_workspace_dependencies = "allow"
