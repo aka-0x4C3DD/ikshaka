@@ -1,28 +1,27 @@
 #![forbid(unsafe_code)]
 //! OS and hardened OCI container sandboxing for Stage 2 BYO agents and media sub-tools.
 
+pub mod container;
+pub mod env;
 pub mod error;
+mod exec;
+pub mod fs_guard;
+pub mod local;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use container::validate_container_mounts;
+pub use container::{ContainerRuntime, HardenedContainerRunner};
+pub use env::{FORBIDDEN_SANDBOX_ENV_VARS, build_container_env, build_sanitized_env};
 pub use error::SandboxError;
+pub use fs_guard::{
+    read_sandbox_file_nofollow, validate_sandbox_relative_path, write_private_nofollow,
+};
 use ikshaka_core::DeploymentTopology;
-use ikshaka_policy::{EgressPolicyConfig, strip_ansi_and_control};
+use ikshaka_policy::EgressPolicyConfig;
+pub use local::{LocalSandboxRunner, SandboxOutput};
 use serde::{Deserialize, Serialize};
-
-/// Environment variables stripped or locked at the sandbox boundary (`threat-model.md` §3.1).
-pub const FORBIDDEN_SANDBOX_ENV_VARS: &[&str] = &[
-    "HERMES_YOLO_MODE",
-    "HERMES_HOME",
-    "PYTHONPATH",
-    "PYTHONUSERBASE",
-    "NODE_OPTIONS",
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-];
 
 /// Network egress mode enforced on a local sandbox or container runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,7 +170,7 @@ pub fn validate_local_sandbox_config(config: &LocalSandboxConfig) -> Result<(), 
 
     validate_positive_limits(config.timeout_secs, config.max_output_bytes)?;
     config.network_mode.validate()?;
-    validate_extra_env(&config.extra_env)?;
+    env::validate_extra_env(&config.extra_env)?;
     Ok(())
 }
 
@@ -249,8 +248,9 @@ pub fn validate_container_sandbox_config(
     if let Some(scratch) = &config.scratch_dir {
         validate_clean_path("scratch_dir", scratch)?;
     }
+    validate_container_mounts(config)?;
     config.network_mode.validate()?;
-    validate_extra_env(&config.extra_env)?;
+    env::validate_extra_env(&config.extra_env)?;
     Ok(())
 }
 
@@ -316,34 +316,6 @@ fn validate_proxy_url(proxy_url: &str) -> Result<(), SandboxError> {
             field: "network_mode.proxy_url".to_owned(),
             reason: "proxy_url must include a host".to_owned(),
         });
-    }
-    Ok(())
-}
-
-fn validate_extra_env(extra_env: &BTreeMap<String, String>) -> Result<(), SandboxError> {
-    for (k, v) in extra_env {
-        let trimmed = k.trim();
-        if trimmed.is_empty() || trimmed.contains('=') || trimmed.contains('\0') {
-            return Err(SandboxError::Validation {
-                field: "extra_env".to_owned(),
-                reason: format!("invalid environment variable name `{k}`"),
-            });
-        }
-        if v.contains('\0') || strip_ansi_and_control(v) != *v {
-            return Err(SandboxError::Validation {
-                field: "extra_env".to_owned(),
-                reason: format!("environment variable `{k}` contains NUL or control/ANSI bytes"),
-            });
-        }
-        if FORBIDDEN_SANDBOX_ENV_VARS
-            .iter()
-            .any(|blocked| blocked.eq_ignore_ascii_case(trimmed))
-        {
-            return Err(SandboxError::PolicyViolation {
-                rule: "sandbox.locked_env_var".to_owned(),
-                reason: format!("cannot override locked sandbox environment variable `{trimmed}`"),
-            });
-        }
     }
     Ok(())
 }
