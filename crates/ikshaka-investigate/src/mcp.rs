@@ -8,10 +8,10 @@ use chrono::{DateTime, TimeDelta, Utc};
 use ikshaka_core::{
     ActuatorKind, AgentTransportMode, ApprovalGate, ApprovalRequest, ApprovalScope, ApprovalTicket,
     ArtifactId, BlastRadiusTier, ChatboardHub, ContainmentActuator, ContainmentIntent,
-    ContainmentReceipt, CoreError, EntityGraphEngine, EntityKind, EntityRef, ExtensionKind,
-    ExtensionManager, ExtensionManifest, ExtensionState, IocWatchlistProposal, KillSwitch,
-    PostProvenance, SecurityProfile, WatchlistAction, canonical_json_sha256, sha256_hex,
-    validate_human_operator_id,
+    ContainmentOutcome, ContainmentReceipt, CoreError, EntityGraphEngine, EntityKind, EntityRef,
+    ExtensionKind, ExtensionManager, ExtensionManifest, ExtensionState, IocWatchlistProposal,
+    KillSwitch, PostProvenance, SecurityProfile, WatchlistAction, canonical_json_sha256,
+    sha256_hex, validate_human_operator_id,
 };
 use ikshaka_policy::{
     AtomicKillSwitch, ContainmentCoordinator, HybridEgressGate, MAX_OPENUI_GRAPH_NODES,
@@ -40,6 +40,26 @@ const MAX_SEARCH_LIMIT: usize = 50;
 const MAX_INCIDENT_LIMIT: usize = 100;
 const DEFAULT_SCRATCH_READ_BYTES: usize = 256 * 1024;
 const MAX_SCRATCH_READ_BYTES: usize = 1024 * 1024;
+pub const OPERATION_EXTENSION_ROLLBACK: &str = "extension.rollback";
+pub const OPERATION_CONTAINMENT_ROLLBACK: &str = "containment.rollback";
+
+/// Returns canonical JSON arguments bound into an `extension.rollback` approval request.
+pub fn canonical_extension_rollback_args(extension_id: &str) -> Value {
+    json!({
+        "action": "rollback",
+        "extension_id": extension_id,
+    })
+}
+
+/// Returns canonical JSON arguments bound into a `containment.rollback` approval request.
+pub fn canonical_containment_rollback_args(receipt: &ContainmentReceipt) -> Value {
+    json!({
+        "intent_id": receipt.intent_id,
+        "actuator_kind": receipt.actuator_kind,
+        "target": receipt.target,
+        "rollback_token": receipt.rollback_token,
+    })
+}
 
 /// Short-lived scoped Stage 2 session credential held in `Zeroizing<String>` RAM.
 ///
@@ -224,10 +244,20 @@ pub struct IkshakaMcpState {
     pub extension_manager: Option<Arc<dyn ExtensionManager>>,
     pub sandbox_scratch_root: Option<PathBuf>,
     pub actuators: HashMap<ActuatorKind, Arc<dyn ContainmentActuator>>,
+    issued_containment_receipts: AsyncMutex<HashMap<Uuid, ContainmentReceipt>>,
     stage1_attestation: RwLock<RuntimePolicyAttestation>,
 }
 
 impl IkshakaMcpState {
+    /// Registers a server-issued `ContainmentOutcome::Applied` receipt for rollback provenance checks.
+    pub async fn register_containment_receipt(&self, receipt: ContainmentReceipt) {
+        if receipt.outcome == ContainmentOutcome::Applied {
+            self.issued_containment_receipts
+                .lock()
+                .await
+                .insert(receipt.intent_id, receipt);
+        }
+    }
     /// Marks this session token revoked so all subsequent MCP calls fail closed.
     pub fn revoke(&self) {
         self.revoked.store(true, Ordering::SeqCst);
@@ -371,6 +401,7 @@ impl IkshakaMcpServerBuilder {
             extension_manager: self.extension_manager,
             sandbox_scratch_root: self.sandbox_scratch_root,
             actuators: self.actuators,
+            issued_containment_receipts: AsyncMutex::new(HashMap::new()),
             stage1_attestation: RwLock::new(self.stage1_attestation),
         });
         Ok(IkshakaMcpServer::from_state(state))
@@ -1190,27 +1221,50 @@ impl IkshakaMcpServer {
                     })))
                 }
             },
-            "rollback" => match ext_mgr.rollback(&args.extension_id).await {
-                Ok(rolled_back) => {
-                    self.record_audit("request_extension_install", &args_sha, "allow", None);
-                    Ok(CallToolResult::structured(
-                        serde_json::to_value(&rolled_back)
-                            .map_err(|e| McpError::internal_error(e.to_string(), None))?,
-                    ))
-                }
-                Err(err) => {
-                    self.record_audit(
+            "rollback" => {
+                let rollback_ticket_sha = match self
+                    .verify_and_consume_rollback_ticket(
                         "request_extension_install",
+                        OPERATION_EXTENSION_ROLLBACK,
+                        canonical_extension_rollback_args(&args.extension_id),
+                        &args.extension_id,
+                        &format!("rollback extension {}", args.extension_id),
                         &args_sha,
-                        &format!("deny:{err}"),
-                        None,
-                    );
-                    Ok(CallToolResult::structured_error(json!({
-                        "error": "extension_rollback_failed",
-                        "reason": err.to_string()
-                    })))
+                        ticket.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(sha) => Some(sha),
+                    Err(denied) => return Ok(*denied),
+                };
+
+                match ext_mgr.rollback(&args.extension_id).await {
+                    Ok(rolled_back) => {
+                        self.record_audit(
+                            "request_extension_install",
+                            &args_sha,
+                            "allow:rollback",
+                            rollback_ticket_sha,
+                        );
+                        Ok(CallToolResult::structured(
+                            serde_json::to_value(&rolled_back)
+                                .map_err(|e| McpError::internal_error(e.to_string(), None))?,
+                        ))
+                    }
+                    Err(err) => {
+                        self.record_audit(
+                            "request_extension_install",
+                            &args_sha,
+                            &format!("deny:{err}"),
+                            rollback_ticket_sha,
+                        );
+                        Ok(CallToolResult::structured_error(json!({
+                            "error": "extension_rollback_failed",
+                            "reason": err.to_string()
+                        })))
+                    }
                 }
-            },
+            }
             "install_pinned" => {
                 if let Some(payload) = payload_bytes {
                     let manifest = build_extension_manifest(
@@ -1348,10 +1402,87 @@ impl IkshakaMcpServer {
             })));
         };
 
+        let ticket: Option<ApprovalTicket> = args
+            .approval_ticket
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| McpError::invalid_params(format!("invalid approval_ticket: {e}"), None))?;
+        let ticket_sha = ticket.as_ref().map(|t| t.binding_sha256.clone());
+
         if let Some(receipt_val) = args.rollback_receipt {
             let receipt: ContainmentReceipt = serde_json::from_value(receipt_val).map_err(|e| {
                 McpError::invalid_params(format!("invalid rollback_receipt: {e}"), None)
             })?;
+
+            if receipt.actuator_kind != actuator_kind {
+                self.record_audit(
+                    "request_containment",
+                    &args_sha,
+                    "deny:rollback_actuator_mismatch",
+                    ticket_sha,
+                );
+                return Ok(CallToolResult::structured_error(json!({
+                    "error": "policy_violation",
+                    "rule": "containment.rollback_actuator_mismatch",
+                    "reason": format!(
+                        "rollback receipt actuator `{:?}` does not match requested `{:?}`",
+                        receipt.actuator_kind, actuator_kind
+                    )
+                })));
+            }
+            if receipt.rollback_token.trim().is_empty() {
+                self.record_audit(
+                    "request_containment",
+                    &args_sha,
+                    "deny:missing_rollback_token",
+                    ticket_sha,
+                );
+                return Ok(CallToolResult::structured_error(json!({
+                    "error": "validation_error",
+                    "reason": "rollback_receipt requires a non-empty rollback_token"
+                })));
+            }
+
+            // Fail closed unless the exact receipt was issued by this server and has not already rolled back.
+            let provenance_ok = {
+                let issued = self.state.issued_containment_receipts.lock().await;
+                issued.get(&receipt.intent_id).is_some_and(|recorded| {
+                    recorded.outcome == ContainmentOutcome::Applied
+                        && recorded.actuator_kind == receipt.actuator_kind
+                        && recorded.target == receipt.target
+                        && recorded.rollback_token == receipt.rollback_token
+                })
+            };
+            if !provenance_ok {
+                self.record_audit(
+                    "request_containment",
+                    &args_sha,
+                    "deny:unverified_receipt_provenance",
+                    ticket_sha,
+                );
+                return Ok(CallToolResult::structured_error(json!({
+                    "error": "policy_violation",
+                    "rule": "containment.unverified_receipt_provenance",
+                    "reason": "rollback_receipt does not match any active server-issued ContainmentReceipt"
+                })));
+            }
+
+            let rollback_ticket_sha = match self
+                .verify_and_consume_rollback_ticket(
+                    "request_containment",
+                    OPERATION_CONTAINMENT_ROLLBACK,
+                    canonical_containment_rollback_args(&receipt),
+                    &receipt.target,
+                    &receipt.rollback_token,
+                    &args_sha,
+                    ticket.as_ref(),
+                )
+                .await
+            {
+                Ok(sha) => Some(sha),
+                Err(denied) => return Ok(*denied),
+            };
+
             return match self
                 .state
                 .coordinator
@@ -1359,7 +1490,17 @@ impl IkshakaMcpServer {
                 .await
             {
                 Ok(undone) => {
-                    self.record_audit("request_containment", &args_sha, "allow:rollback", None);
+                    self.state
+                        .issued_containment_receipts
+                        .lock()
+                        .await
+                        .remove(&receipt.intent_id);
+                    self.record_audit(
+                        "request_containment",
+                        &args_sha,
+                        "allow:rollback",
+                        rollback_ticket_sha,
+                    );
                     Ok(CallToolResult::structured(
                         serde_json::to_value(&undone)
                             .map_err(|e| McpError::internal_error(e.to_string(), None))?,
@@ -1370,7 +1511,7 @@ impl IkshakaMcpServer {
                         "request_containment",
                         &args_sha,
                         &format!("deny:{err}"),
-                        None,
+                        rollback_ticket_sha,
                     );
                     Ok(CallToolResult::structured_error(json!({
                         "error": "containment_rollback_failed",
@@ -1380,12 +1521,18 @@ impl IkshakaMcpServer {
             };
         }
 
-        let ticket: Option<ApprovalTicket> = args
-            .approval_ticket
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|e| McpError::invalid_params(format!("invalid approval_ticket: {e}"), None))?;
-        let ticket_sha = ticket.as_ref().map(|t| t.binding_sha256.clone());
+        if args.ttl_secs == Some(0) {
+            self.record_audit(
+                "request_containment",
+                &args_sha,
+                "deny:invalid_ttl_secs",
+                ticket_sha,
+            );
+            return Ok(CallToolResult::structured_error(json!({
+                "error": "validation_error",
+                "reason": "containment ttl_secs must be greater than zero when provided"
+            })));
+        }
 
         if let Some(ref t) = ticket
             && t.session_id != self.state.credential.session_id
@@ -1413,15 +1560,32 @@ impl IkshakaMcpServer {
             ticket_id: ticket.as_ref().map(|t| t.ticket_id),
         };
 
+        let rust_floor = if intent.ttl_secs.is_some_and(|t| t > 0 && t <= 900) {
+            BlastRadiusTier::LowReversible
+        } else {
+            BlastRadiusTier::HighImpact
+        };
         let blast_radius = match args.blast_radius.as_deref() {
-            None => {
-                if intent.ttl_secs.is_some_and(|t| t > 0 && t <= 900) {
-                    BlastRadiusTier::LowReversible
-                } else {
-                    BlastRadiusTier::HighImpact
+            None => rust_floor,
+            Some(raw) => {
+                let requested = parse_containment_blast_radius(raw)?;
+                if blast_radius_rank(requested) < blast_radius_rank(rust_floor) {
+                    self.record_audit(
+                        "request_containment",
+                        &args_sha,
+                        "deny:blast_radius_downgrade",
+                        ticket_sha,
+                    );
+                    return Ok(CallToolResult::structured_error(json!({
+                        "error": "policy_violation",
+                        "rule": "containment.blast_radius_floor",
+                        "reason": format!(
+                            "caller blast_radius `{requested:?}` cannot weaken Rust-derived floor `{rust_floor:?}`"
+                        )
+                    })));
                 }
+                requested
             }
-            Some(raw) => parse_containment_blast_radius(raw)?,
         };
 
         let canonical_args = if let Some(ref t) = ticket {
@@ -1488,6 +1652,9 @@ impl IkshakaMcpServer {
             .await
         {
             Ok(receipt) => {
+                self.state
+                    .register_containment_receipt(receipt.clone())
+                    .await;
                 self.record_audit("request_containment", &args_sha, "allow", ticket_sha);
                 Ok(CallToolResult::structured(
                     serde_json::to_value(&receipt)
@@ -1586,6 +1753,109 @@ impl IkshakaMcpServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for IkshakaMcpServer {}
+
+impl IkshakaMcpServer {
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_and_consume_rollback_ticket(
+        &self,
+        tool_name: &str,
+        expected_op_kind: &str,
+        canonical_args: Value,
+        target: &str,
+        rollback_plan: &str,
+        args_sha: &str,
+        ticket: Option<&ApprovalTicket>,
+    ) -> Result<String, Box<CallToolResult>> {
+        let Some(t) = ticket else {
+            self.record_audit(tool_name, args_sha, "deny:approval_required", None);
+            return Err(Box::new(CallToolResult::structured_error(json!({
+                "error": "approval_required",
+                "rule": format!("{expected_op_kind}.human_approval_required"),
+                "reason": format!("{expected_op_kind} requires an AllowOnce human ApprovalTicket")
+            }))));
+        };
+
+        let ticket_sha = Some(t.binding_sha256.clone());
+        if t.session_id != self.state.credential.session_id {
+            self.record_audit(
+                tool_name,
+                args_sha,
+                "deny:ticket_session_mismatch",
+                ticket_sha,
+            );
+            return Err(Box::new(CallToolResult::structured_error(json!({
+                "error": "ticket_mismatch",
+                "reason": "ApprovalTicket session_id does not match current MCP session"
+            }))));
+        }
+        if !matches!(t.scope, ApprovalScope::AllowOnce) {
+            self.record_audit(tool_name, args_sha, "deny:allow_once_required", ticket_sha);
+            return Err(Box::new(CallToolResult::structured_error(json!({
+                "error": "policy_violation",
+                "reason": format!("{expected_op_kind} requires ApprovalScope::AllowOnce")
+            }))));
+        }
+        if let Err(err) = validate_human_operator_id(&t.operator_id) {
+            self.record_audit(tool_name, args_sha, &format!("deny:{err}"), ticket_sha);
+            return Err(Box::new(CallToolResult::structured_error(json!({
+                "error": "approval_denied",
+                "reason": err.to_string()
+            }))));
+        }
+        if !t.operation_kind.eq_ignore_ascii_case(expected_op_kind) {
+            self.record_audit(
+                tool_name,
+                args_sha,
+                "deny:ticket_operation_mismatch",
+                ticket_sha,
+            );
+            return Err(Box::new(CallToolResult::structured_error(json!({
+                "error": "ticket_mismatch",
+                "reason": format!(
+                    "ApprovalTicket operation_kind `{}` does not authorize `{expected_op_kind}`",
+                    t.operation_kind
+                )
+            }))));
+        }
+
+        let mut approval_req = match ApprovalRequest::new(
+            expected_op_kind,
+            canonical_args,
+            target,
+            &self.state.credential.session_id,
+            BlastRadiusTier::HighImpact,
+            rollback_plan,
+            self.state.approval_gate.active_profile(),
+            t.issued_at,
+            t.expiry_utc,
+        ) {
+            Ok(req) => req,
+            Err(err) => {
+                self.record_audit(tool_name, args_sha, &format!("deny:{err}"), ticket_sha);
+                return Err(Box::new(CallToolResult::structured_error(json!({
+                    "error": "validation_error",
+                    "reason": err.to_string()
+                }))));
+            }
+        };
+        approval_req.request_id = t.request_id;
+
+        if let Err(err) = self
+            .state
+            .approval_gate
+            .consume_ticket(&approval_req, t)
+            .await
+        {
+            self.record_audit(tool_name, args_sha, &format!("deny:{err}"), ticket_sha);
+            return Err(Box::new(CallToolResult::structured_error(json!({
+                "error": "approval_denied",
+                "reason": err.to_string()
+            }))));
+        }
+
+        Ok(t.binding_sha256.clone())
+    }
+}
 
 fn verify_extension_ticket_bounds(
     ticket: &ApprovalTicket,
@@ -1765,6 +2035,15 @@ fn parse_actuator_kind(raw: &str) -> Result<ActuatorKind, McpError> {
                 ))
             }
         }
+    }
+}
+
+fn blast_radius_rank(tier: BlastRadiusTier) -> u8 {
+    match tier {
+        BlastRadiusTier::ReadOnly => 0,
+        BlastRadiusTier::LowReversible => 1,
+        BlastRadiusTier::HighImpact => 2,
+        BlastRadiusTier::FleetWide => 3,
     }
 }
 
@@ -2015,5 +2294,450 @@ mod tests {
         drop(client);
         let _ = server_task.await;
         sqlite.verify_chain().expect("audit chain valid");
+    }
+
+    #[tokio::test]
+    async fn mcp_enforces_rollback_approval_receipt_provenance_and_blast_radius_floor() {
+        let (dir, sqlite) = temp_sqlite("rollback-and-floor");
+        let ks = Arc::new(AtomicKillSwitch::new());
+        let gate = Arc::new(PolicyApprovalGate::new(
+            SecurityProfile::Flexible,
+            ProtectedAssets::default(),
+            ks.clone(),
+        ));
+        let proxy = Arc::new(
+            SandboxEgressProxy::hybrid_sandbox(["cisa.gov"])
+                .expect("proxy")
+                .with_kill_switch(ks.clone())
+                .with_sqlite(sqlite.clone()),
+        );
+
+        let ext_root = dir.0.join("extensions");
+        let core_forbidden = dir.0.join("core_forbidden");
+        std::fs::create_dir_all(&ext_root).expect("mkdir ext");
+        std::fs::create_dir_all(&core_forbidden).expect("mkdir core");
+        let ext_mgr = Arc::new(
+            ikshaka_extensions::IsolatedExtensionManager::new(
+                ext_root.clone(),
+                vec![core_forbidden],
+                gate.clone(),
+                ks.clone(),
+                sqlite.clone(),
+            )
+            .expect("ext mgr"),
+        );
+
+        #[cfg(unix)]
+        let (nft_bin, nft_log) = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.0.join("test-nft-mcp");
+            let log = dir.0.join("nft_mcp.log");
+            let body = format!("#!/bin/sh\necho \"$*\" >> \"{}\"\nexit 0\n", log.display());
+            std::fs::write(&script, body).expect("write nft");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod nft");
+            (script, Some(log))
+        };
+        #[cfg(windows)]
+        let (nft_bin, nft_log): (PathBuf, Option<PathBuf>) = (dir.0.join("missing-nft.exe"), None);
+
+        let fw_actuator = Arc::new(
+            HostFirewallContainmentActuator::new(crate::firewall::HostFirewallConfig {
+                nft_binary: nft_bin,
+                ..crate::firewall::HostFirewallConfig::default()
+            })
+            .expect("fw")
+            .with_approval_gate(gate.clone())
+            .with_kill_switch(ks.clone()),
+        );
+
+        let cred =
+            ScopedSessionCredential::issue("sess-sec-376", AgentTransportMode::LocalSandbox, 300)
+                .expect("cred");
+        let token = cred.token_secret().to_owned();
+        let server =
+            IkshakaMcpServer::builder(cred, ks.clone(), gate.clone(), sqlite.clone(), proxy)
+                .with_extension_manager(ext_mgr.clone())
+                .with_actuator(fw_actuator.clone())
+                .with_stage1_attestation(RuntimePolicyAttestation {
+                    stage1_calibrated: true,
+                    stage1_confidence: Some(0.95),
+                    system1_degraded: false,
+                    tenant_scope: "canary".to_owned(),
+                })
+                .build()
+                .expect("build server");
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn({
+            let srv = server.clone();
+            async move {
+                let running = srv.serve(server_io).await.expect("serve mcp");
+                let _ = running.waiting().await;
+            }
+        });
+        let client = ().serve(client_io).await.expect("connect client");
+
+        // Defect 2: Flexible + calibrated Stage 1 + ttl_secs=None + blast_radius=low_reversible MUST fail closed.
+        let perm_override = client
+            .call_tool(call_params(
+                "request_containment",
+                json!({
+                    "session_token": token,
+                    "operation_kind": "containment.block_ip",
+                    "actuator_kind": "host_firewall",
+                    "target": "198.51.100.44",
+                    "ttl_secs": null,
+                    "rollback_token": "rb-perm-bypass",
+                    "blast_radius": "low_reversible"
+                }),
+            ))
+            .await
+            .expect("call completes with structured error");
+        assert_eq!(perm_override.is_error, Some(true));
+
+        let long_ttl_override = client
+            .call_tool(call_params(
+                "request_containment",
+                json!({
+                    "session_token": token,
+                    "operation_kind": "containment.block_ip",
+                    "actuator_kind": "host_firewall",
+                    "target": "198.51.100.45",
+                    "ttl_secs": 1200,
+                    "rollback_token": "rb-long-bypass",
+                    "blast_radius": "low_reversible"
+                }),
+            ))
+            .await
+            .expect("long ttl downgrade denied");
+        assert_eq!(long_ttl_override.is_error, Some(true));
+
+        let zero_ttl = client
+            .call_tool(call_params(
+                "request_containment",
+                json!({
+                    "session_token": token,
+                    "operation_kind": "containment.block_ip",
+                    "actuator_kind": "host_firewall",
+                    "target": "198.51.100.46",
+                    "ttl_secs": 0,
+                    "rollback_token": "rb-zero"
+                }),
+            ))
+            .await
+            .expect("zero ttl denied");
+        assert_eq!(zero_ttl.is_error, Some(true));
+
+        // Defect 1: Forged rollback_receipt JSON fails closed without executing nft delete element.
+        let forged_receipt = ContainmentReceipt {
+            intent_id: Uuid::now_v7(),
+            actuator_kind: ActuatorKind::HostFirewall,
+            target: "198.51.100.99".to_owned(),
+            outcome: ContainmentOutcome::Applied,
+            rollback_token: "rb-forged".to_owned(),
+            executed_at: Utc::now(),
+            detail: "forged".to_owned(),
+        };
+        let forged_res = client
+            .call_tool(call_params(
+                "request_containment",
+                json!({
+                    "session_token": token,
+                    "operation_kind": "containment.rollback",
+                    "actuator_kind": "host_firewall",
+                    "target": "198.51.100.99",
+                    "rollback_token": "rb-forged",
+                    "rollback_receipt": serde_json::to_value(&forged_receipt).unwrap(),
+                }),
+            ))
+            .await
+            .expect("forged receipt rejected");
+        assert_eq!(forged_res.is_error, Some(true));
+
+        // Mismatched actuator_kind on rollback receipt rejected.
+        let wrong_actuator_receipt = ContainmentReceipt {
+            actuator_kind: ActuatorKind::VelociraptorHunt,
+            ..forged_receipt.clone()
+        };
+        let wrong_act_res = client
+            .call_tool(call_params(
+                "request_containment",
+                json!({
+                    "session_token": token,
+                    "operation_kind": "containment.rollback",
+                    "actuator_kind": "host_firewall",
+                    "target": "198.51.100.99",
+                    "rollback_token": "rb-forged",
+                    "rollback_receipt": serde_json::to_value(&wrong_actuator_receipt).unwrap(),
+                }),
+            ))
+            .await
+            .expect("mismatched actuator rejected");
+        assert_eq!(wrong_act_res.is_error, Some(true));
+
+        // Verify nft was NEVER invoked by any of the bypass attempts above.
+        if let Some(ref log_path) = nft_log {
+            assert!(
+                !log_path.exists(),
+                "bypass attempts must never invoke nft: {:?}",
+                std::fs::read_to_string(log_path)
+            );
+        }
+
+        // Valid server-issued receipt: ticketless rollback MUST fail, ticketed human AllowOnce MUST succeed, replay MUST fail.
+        #[cfg(unix)]
+        {
+            let now = Utc::now();
+            let intent = ContainmentIntent {
+                intent_id: Uuid::now_v7(),
+                operation_kind: "containment.block_ip".to_owned(),
+                actuator_kind: ActuatorKind::HostFirewall,
+                target: "203.0.113.55".to_owned(),
+                ttl_secs: Some(600),
+                rollback_token: "rb-real-55".to_owned(),
+                parameters: BTreeMap::new(),
+                ticket_id: None,
+            };
+            let apply_req = ApprovalRequest::new(
+                "containment.block_ip",
+                HostFirewallContainmentActuator::canonical_arguments_for_intent(&intent),
+                "203.0.113.55",
+                "sess-sec-376",
+                BlastRadiusTier::LowReversible,
+                "rb-real-55",
+                SecurityProfile::Flexible,
+                now,
+                now + TimeDelta::minutes(5),
+            )
+            .expect("apply req");
+            let apply_ticket = gate
+                .issue_human_ticket(
+                    &apply_req,
+                    ApprovalScope::AllowOnce,
+                    now + TimeDelta::minutes(5),
+                    "operator-alice",
+                )
+                .expect("apply ticket");
+            let apply_res = client
+                .call_tool(call_params(
+                    "request_containment",
+                    json!({
+                        "session_token": token,
+                        "operation_kind": "containment.block_ip",
+                        "actuator_kind": "host_firewall",
+                        "target": "203.0.113.55",
+                        "ttl_secs": 600,
+                        "rollback_token": "rb-real-55",
+                        "approval_ticket": serde_json::to_value(&apply_ticket).unwrap(),
+                    }),
+                ))
+                .await
+                .expect("apply succeeds");
+            assert_eq!(apply_res.is_error, Some(false));
+            let receipt: ContainmentReceipt =
+                serde_json::from_value(apply_res.structured_content.expect("receipt"))
+                    .expect("parse receipt");
+
+            // Ticketless rollback of genuinely issued receipt fails closed.
+            let no_ticket_rb = client
+                .call_tool(call_params(
+                    "request_containment",
+                    json!({
+                        "session_token": token,
+                        "operation_kind": "containment.rollback",
+                        "actuator_kind": "host_firewall",
+                        "target": "203.0.113.55",
+                        "rollback_token": "rb-real-55",
+                        "rollback_receipt": serde_json::to_value(&receipt).unwrap(),
+                    }),
+                ))
+                .await
+                .expect("ticketless rollback rejected");
+            assert_eq!(no_ticket_rb.is_error, Some(true));
+
+            // Forged receipt WITH a ticket pointing to real receipt also rejected if fields differ.
+            let rb_req = ApprovalRequest::new(
+                OPERATION_CONTAINMENT_ROLLBACK,
+                canonical_containment_rollback_args(&receipt),
+                &receipt.target,
+                "sess-sec-376",
+                BlastRadiusTier::HighImpact,
+                &receipt.rollback_token,
+                SecurityProfile::Flexible,
+                now,
+                now + TimeDelta::minutes(5),
+            )
+            .expect("rb req");
+            let rb_ticket = gate
+                .issue_human_ticket(
+                    &rb_req,
+                    ApprovalScope::AllowOnce,
+                    now + TimeDelta::minutes(5),
+                    "operator-alice",
+                )
+                .expect("rb ticket");
+            let ok_rb = client
+                .call_tool(call_params(
+                    "request_containment",
+                    json!({
+                        "session_token": token,
+                        "operation_kind": "containment.rollback",
+                        "actuator_kind": "host_firewall",
+                        "target": "203.0.113.55",
+                        "rollback_token": "rb-real-55",
+                        "rollback_receipt": serde_json::to_value(&receipt).unwrap(),
+                        "approval_ticket": serde_json::to_value(&rb_ticket).unwrap(),
+                    }),
+                ))
+                .await
+                .expect("ticketed rollback succeeds");
+            assert_eq!(ok_rb.is_error, Some(false));
+
+            // Replaying the same AllowOnce rollback ticket (or same receipt) MUST fail.
+            let replay_rb = client
+                .call_tool(call_params(
+                    "request_containment",
+                    json!({
+                        "session_token": token,
+                        "operation_kind": "containment.rollback",
+                        "actuator_kind": "host_firewall",
+                        "target": "203.0.113.55",
+                        "rollback_token": "rb-real-55",
+                        "rollback_receipt": serde_json::to_value(&receipt).unwrap(),
+                        "approval_ticket": serde_json::to_value(&rb_ticket).unwrap(),
+                    }),
+                ))
+                .await
+                .expect("replay rollback rejected");
+            assert_eq!(replay_rb.is_error, Some(true));
+
+            let logged = std::fs::read_to_string(nft_log.as_ref().unwrap()).expect("nft log");
+            let lines: Vec<&str> = logged.lines().collect();
+            assert_eq!(lines.len(), 3, "unexpected nft commands: {lines:?}");
+            assert_eq!(lines[0], "list set inet ikshaka blocked_ips");
+            assert_eq!(
+                lines[1],
+                "add element inet ikshaka blocked_ips { 203.0.113.55 timeout 600s }"
+            );
+            assert_eq!(
+                lines[2],
+                "delete element inet ikshaka blocked_ips { 203.0.113.55 }"
+            );
+        }
+
+        // Defect 3: MCP extension rollback requires human AllowOnce ticket bound to extension.rollback.
+        let payload = "echo 'hello safe skill'\n";
+        let quar = client
+            .call_tool(call_params(
+                "request_extension_install",
+                json!({
+                    "session_token": token,
+                    "action": "quarantine",
+                    "extension_id": "skill-sec-rb",
+                    "name": "Sec Rollback Skill",
+                    "version": "1.0.0",
+                    "kind": "skill",
+                    "source_url": "https://extensions.ikshaka.invalid/sec-rb.tar",
+                    "payload_utf8": payload,
+                }),
+            ))
+            .await
+            .expect("quarantine");
+        assert_eq!(quar.is_error, Some(false));
+
+        let inst_req = ext_mgr
+            .build_install_approval_request("skill-sec-rb", "sess-sec-376")
+            .expect("install req");
+        let inst_ticket = gate
+            .issue_human_ticket(
+                &inst_req,
+                ApprovalScope::AllowOnce,
+                inst_req.expires_at,
+                "operator-alice",
+            )
+            .expect("install ticket");
+        let inst_ok = client
+            .call_tool(call_params(
+                "request_extension_install",
+                json!({
+                    "session_token": token,
+                    "action": "install_pinned",
+                    "extension_id": "skill-sec-rb",
+                    "approval_ticket": serde_json::to_value(&inst_ticket).unwrap(),
+                }),
+            ))
+            .await
+            .expect("install pinned");
+        assert_eq!(inst_ok.is_error, Some(false));
+
+        // Ticketless extension rollback via MCP MUST be denied; installed directory must remain.
+        let ext_rb_denied = client
+            .call_tool(call_params(
+                "request_extension_install",
+                json!({
+                    "session_token": token,
+                    "action": "rollback",
+                    "extension_id": "skill-sec-rb",
+                }),
+            ))
+            .await
+            .expect("ticketless ext rollback rejected");
+        assert_eq!(ext_rb_denied.is_error, Some(true));
+        assert!(ext_root.join("installed").join("skill-sec-rb").exists());
+
+        // Human AllowOnce ticket bound to extension.rollback succeeds once and rejects replay.
+        let rb_now = Utc::now();
+        let ext_rb_req = ApprovalRequest::new(
+            OPERATION_EXTENSION_ROLLBACK,
+            canonical_extension_rollback_args("skill-sec-rb"),
+            "skill-sec-rb",
+            "sess-sec-376",
+            BlastRadiusTier::HighImpact,
+            "rollback extension skill-sec-rb",
+            SecurityProfile::Flexible,
+            rb_now,
+            rb_now + TimeDelta::minutes(5),
+        )
+        .expect("ext rb req");
+        let ext_rb_ticket = gate
+            .issue_human_ticket(
+                &ext_rb_req,
+                ApprovalScope::AllowOnce,
+                rb_now + TimeDelta::minutes(5),
+                "operator-alice",
+            )
+            .expect("ext rb ticket");
+        let ext_rb_ok = client
+            .call_tool(call_params(
+                "request_extension_install",
+                json!({
+                    "session_token": token,
+                    "action": "rollback",
+                    "extension_id": "skill-sec-rb",
+                    "approval_ticket": serde_json::to_value(&ext_rb_ticket).unwrap(),
+                }),
+            ))
+            .await
+            .expect("ticketed ext rollback succeeds");
+        assert_eq!(ext_rb_ok.is_error, Some(false));
+
+        let ext_rb_replay = client
+            .call_tool(call_params(
+                "request_extension_install",
+                json!({
+                    "session_token": token,
+                    "action": "rollback",
+                    "extension_id": "skill-sec-rb",
+                    "approval_ticket": serde_json::to_value(&ext_rb_ticket).unwrap(),
+                }),
+            ))
+            .await
+            .expect("replay ext rollback denied");
+        assert_eq!(ext_rb_replay.is_error, Some(true));
+
+        drop(client);
+        let _ = server_task.await;
+        sqlite.verify_chain().expect("audit chain intact");
     }
 }

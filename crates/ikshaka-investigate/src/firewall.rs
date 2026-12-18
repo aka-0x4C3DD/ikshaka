@@ -540,6 +540,15 @@ impl ContainmentActuator for HostFirewallContainmentActuator {
     ) -> BoxFuture<'a, Result<ContainmentReceipt, CoreError>> {
         Box::pin(async move {
             self.config.validate()?;
+            if receipt.actuator_kind != ActuatorKind::HostFirewall {
+                return Err(CoreError::Validation {
+                    field: "actuator_kind".to_owned(),
+                    reason: format!(
+                        "HostFirewallContainmentActuator cannot rollback `{:?}` receipt",
+                        receipt.actuator_kind
+                    ),
+                });
+            }
             if receipt.rollback_token.trim().is_empty() {
                 return Err(CoreError::Validation {
                     field: "rollback_token".to_owned(),
