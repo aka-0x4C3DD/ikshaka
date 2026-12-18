@@ -28,13 +28,16 @@ use ikshaka_bus::DurableOutbox;
 use ikshaka_chatboard::SqliteChatboardHub;
 use ikshaka_core::{
     ActuatorKind, AgentTransport, AgentTransportMode, ApprovalRequest, ApprovalScope, ArtifactId,
-    ArtifactVault, BlastRadiusTier, BusPriority, ChatboardHub, ChatboardPost, ContainmentActuator,
-    ContainmentIntent, CoreError, DeepAgentSession, ExtensionManager, IocWatchlistProposal,
-    KillSwitch, KillTriggerSource, PostProvenance, SecurityProfile, Severity, TriageOutcome,
-    TriageVerdict, WatchlistAction,
+    ArtifactVault, BlastRadiusTier, BusPriority, ChatboardHub, ChatboardPost, ContainmentIntent,
+    CoreError, DeepAgentSession, IocWatchlistProposal, KillSwitch, KillTriggerSource,
+    PostProvenance, SecurityProfile, Severity, TriageOutcome, TriageVerdict, WatchlistAction,
 };
 use ikshaka_extensions::IsolatedExtensionManager;
 use ikshaka_graph::{GraphWindowConfig, SlidingEntityGraph};
+use ikshaka_investigate::mcp::{
+    OPERATION_CONTAINMENT_ROLLBACK, OPERATION_EXTENSION_ROLLBACK,
+    canonical_containment_rollback_args, canonical_extension_rollback_args,
+};
 use ikshaka_investigate::proxy::SandboxEgressProxy;
 use ikshaka_investigate::transport::accept_verified_mtls_acp_stream;
 use ikshaka_investigate::{
@@ -43,7 +46,9 @@ use ikshaka_investigate::{
     MAX_CONCURRENT_STAGE2_SESSIONS, RemoteAcpAgentTransport, RemoteAcpBackend, RemoteMtlsAcpConfig,
     RemoteMtlsAcpServerConfig, ScopedSessionCredential, Stage2InvestigatorPool,
 };
-use ikshaka_policy::{AtomicKillSwitch, PolicyApprovalGate, ProtectedAssets};
+use ikshaka_policy::{
+    AtomicKillSwitch, PolicyApprovalGate, ProtectedAssets, RuntimePolicyAttestation,
+};
 use ikshaka_sandbox::{
     ContainerSandboxConfig, HardenedContainerRunner, LocalSandboxConfig, LocalSandboxRunner,
     SandboxNetworkMode,
@@ -1544,15 +1549,80 @@ fn stg2_01_mcp_wire_systemone_chatboard_sandbox_proxy_extensions_firewall_pool()
                 .exists()
         );
 
-        // Rollback removes active installed artifact cleanly.
-        let rb = ext_mgr
-            .rollback("skill-ioc-enricher")
+        // Ticketless MCP extension rollback must fail closed; valid human AllowOnce ticket succeeds & blocks replay.
+        let ext_rb_denied = client
+            .call_tool(call_params(
+                "request_extension_install",
+                json!({
+                    "session_token": token,
+                    "action": "rollback",
+                    "extension_id": "skill-ioc-enricher",
+                }),
+            ))
             .await
-            .expect("rollback extension");
+            .expect("ticketless ext rollback denied");
+        assert_eq!(ext_rb_denied.is_error, Some(true));
+        assert!(
+            ext_root
+                .join("installed")
+                .join("skill-ioc-enricher")
+                .exists()
+        );
+
+        let ext_rb_now = Utc::now();
+        let ext_rb_req = ApprovalRequest::new(
+            OPERATION_EXTENSION_ROLLBACK,
+            canonical_extension_rollback_args("skill-ioc-enricher"),
+            "skill-ioc-enricher",
+            "sess-mcp-wire",
+            BlastRadiusTier::HighImpact,
+            "rollback extension skill-ioc-enricher",
+            SecurityProfile::Strict,
+            ext_rb_now,
+            ext_rb_now + TimeDelta::minutes(5),
+        )
+        .expect("ext rb req");
+        let ext_rb_ticket = gate
+            .issue_human_ticket(
+                &ext_rb_req,
+                ApprovalScope::AllowOnce,
+                ext_rb_now + TimeDelta::minutes(5),
+                "operator-alice",
+            )
+            .expect("ext rb ticket");
+        let ext_rb_ok = client
+            .call_tool(call_params(
+                "request_extension_install",
+                json!({
+                    "session_token": token,
+                    "action": "rollback",
+                    "extension_id": "skill-ioc-enricher",
+                    "approval_ticket": serde_json::to_value(&ext_rb_ticket).unwrap(),
+                }),
+            ))
+            .await
+            .expect("ticketed MCP ext rollback succeeds");
+        assert_eq!(ext_rb_ok.is_error, Some(false));
+        let rb: ikshaka_core::ExtensionManifest =
+            serde_json::from_value(ext_rb_ok.structured_content.expect("rb manifest"))
+                .expect("parse rolled back manifest");
         assert!(matches!(
             rb.state,
             ikshaka_core::ExtensionState::RolledBack | ikshaka_core::ExtensionState::Purged
         ));
+        let ext_rb_replay = client
+            .call_tool(call_params(
+                "request_extension_install",
+                json!({
+                    "session_token": token,
+                    "action": "rollback",
+                    "extension_id": "skill-ioc-enricher",
+                    "approval_ticket": serde_json::to_value(&ext_rb_ticket).unwrap(),
+                }),
+            ))
+            .await
+            .expect("replay ext rollback rejected");
+        assert_eq!(ext_rb_replay.is_error, Some(true));
 
         // `request_containment` via `HostFirewallContainmentActuator`!
         let intent = ContainmentIntent {
@@ -1614,18 +1684,96 @@ fn stg2_01_mcp_wire_systemone_chatboard_sandbox_proxy_extensions_firewall_pool()
             let receipt_val = contain_res.structured_content.expect("receipt");
             let receipt: ikshaka_core::ContainmentReceipt =
                 serde_json::from_value(receipt_val).expect("parse receipt");
-            fw_actuator
-                .rollback_or_compensate(&receipt)
+
+            // Forged rollback receipt and ticketless rollback must BOTH fail closed without invoking nft delete.
+            let forged_receipt = ikshaka_core::ContainmentReceipt {
+                intent_id: Uuid::now_v7(),
+                actuator_kind: ActuatorKind::HostFirewall,
+                target: "198.51.100.77".to_owned(),
+                outcome: ikshaka_core::ContainmentOutcome::Applied,
+                rollback_token: "rb-forged-wire".to_owned(),
+                executed_at: Utc::now(),
+                detail: "forged".to_owned(),
+            };
+            let forged_rb = client
+                .call_tool(call_params(
+                    "request_containment",
+                    json!({
+                        "session_token": token,
+                        "operation_kind": "containment.rollback",
+                        "actuator_kind": "host_firewall",
+                        "target": "198.51.100.77",
+                        "rollback_token": "rb-forged-wire",
+                        "rollback_receipt": serde_json::to_value(&forged_receipt).unwrap(),
+                    }),
+                ))
                 .await
-                .expect("rollback firewall");
+                .expect("forged rollback rejected");
+            assert_eq!(forged_rb.is_error, Some(true));
+
+            let no_ticket_rb = client
+                .call_tool(call_params(
+                    "request_containment",
+                    json!({
+                        "session_token": token,
+                        "operation_kind": "containment.rollback",
+                        "actuator_kind": "host_firewall",
+                        "target": "203.0.113.99",
+                        "rollback_token": "rb-wire-1",
+                        "rollback_receipt": serde_json::to_value(&receipt).unwrap(),
+                    }),
+                ))
+                .await
+                .expect("ticketless rollback rejected");
+            assert_eq!(no_ticket_rb.is_error, Some(true));
+
+            let rb_now = Utc::now();
+            let rb_req = ApprovalRequest::new(
+                OPERATION_CONTAINMENT_ROLLBACK,
+                canonical_containment_rollback_args(&receipt),
+                &receipt.target,
+                "sess-mcp-wire",
+                BlastRadiusTier::HighImpact,
+                &receipt.rollback_token,
+                SecurityProfile::Strict,
+                rb_now,
+                rb_now + TimeDelta::minutes(5),
+            )
+            .expect("rb req");
+            let rb_ticket = gate
+                .issue_human_ticket(
+                    &rb_req,
+                    ApprovalScope::AllowOnce,
+                    rb_now + TimeDelta::minutes(5),
+                    "operator-alice",
+                )
+                .expect("rb ticket");
+            let ok_rb = client
+                .call_tool(call_params(
+                    "request_containment",
+                    json!({
+                        "session_token": token,
+                        "operation_kind": "containment.rollback",
+                        "actuator_kind": "host_firewall",
+                        "target": "203.0.113.99",
+                        "rollback_token": "rb-wire-1",
+                        "rollback_receipt": serde_json::to_value(&receipt).unwrap(),
+                        "approval_ticket": serde_json::to_value(&rb_ticket).unwrap(),
+                    }),
+                ))
+                .await
+                .expect("ticketed MCP rollback succeeds");
+            assert_eq!(ok_rb.is_error, Some(false));
+
             let capture = fs::read_to_string(nft_capture_log.expect("log path")).expect("read log");
             assert!(
                 capture
                     .contains("add element inet ikshaka blocked_ips { 203.0.113.99 timeout 600s }")
             );
             assert!(capture.contains("delete element inet ikshaka blocked_ips { 203.0.113.99 }"));
+            assert!(!capture.contains("198.51.100.77"));
 
-            // Replaying the same AllowOnce ticket must fail closed!
+            // Replaying the same AllowOnce containment or rollback tickets must fail closed!
             let replay = client
                 .call_tool(call_params(
                     "request_containment",
@@ -1643,12 +1791,58 @@ fn stg2_01_mcp_wire_systemone_chatboard_sandbox_proxy_extensions_firewall_pool()
                 .await
                 .expect("replay returns structured error");
             assert_eq!(replay.is_error, Some(true));
+
+            let replay_rb = client
+                .call_tool(call_params(
+                    "request_containment",
+                    json!({
+                        "session_token": token,
+                        "operation_kind": "containment.rollback",
+                        "actuator_kind": "host_firewall",
+                        "target": "203.0.113.99",
+                        "rollback_token": "rb-wire-1",
+                        "rollback_receipt": serde_json::to_value(&receipt).unwrap(),
+                        "approval_ticket": serde_json::to_value(&rb_ticket).unwrap(),
+                    }),
+                ))
+                .await
+                .expect("replay rollback returns structured error");
+            assert_eq!(replay_rb.is_error, Some(true));
         }
         #[cfg(windows)]
         {
             // Missing nft binary fails healthcheck/apply cleanly via BackendUnavailable without panicking.
             assert_eq!(contain_res.is_error, Some(true));
         }
+
+        // Permanent containment override (ttl_secs=null + blast_radius="low_reversible") must be
+        // denied even under Flexible with calibrated Stage 1 and zero approval_ticket on all OSes.
+        gate.set_profile(SecurityProfile::Flexible, "operator-alice")
+            .expect("set flexible");
+        server
+            .state()
+            .set_stage1_attestation(RuntimePolicyAttestation {
+                stage1_calibrated: true,
+                stage1_confidence: Some(0.95),
+                system1_degraded: false,
+                tenant_scope: "canary".to_owned(),
+            });
+        let flex_bypass = client
+            .call_tool(call_params(
+                "request_containment",
+                json!({
+                    "session_token": token,
+                    "operation_kind": "containment.block_ip",
+                    "actuator_kind": "host_firewall",
+                    "target": "203.0.113.250",
+                    "ttl_secs": null,
+                    "rollback_token": "rb-perm-flex",
+                    "blast_radius": "low_reversible",
+                }),
+            ))
+            .await
+            .expect("flexible permanent override denied");
+        assert_eq!(flex_bypass.is_error, Some(true));
 
         // Finally verify KillSwitch aborts queued pool escalations & blocks subsequent MCP calls.
         let _queued_to_abort = pool
